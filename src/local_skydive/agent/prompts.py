@@ -75,12 +75,13 @@ Respond with ONLY a single valid JSON object (no markdown fences, no extra prose
     }
   ],
   "actions": [],
-  "status": "done|needs_user"
+  "status": "continue|done|needs_user"
 }
 
 RULES:
-- NEVER emit click, drag, scroll, type_text, or hotkey actions in Guide Mode. Only use `annotations` (and optionally `zoom_region` / `reset_zoom` if you need a closer look first).
+- NEVER emit click, drag, scroll, type_text, or hotkey actions in Guide Mode. Only use `annotations` (and `zoom_region` / `reset_zoom` when you need a sharper 1:1 close-up).
 - ALL coordinates are normalized 0..1000 relative to the provided image.
+- If the user asks you to read small text (e.g. a taskbar clock, toolbar tooltip, spreadsheet cell) or locate a tiny icon on a wide high-resolution display, emit a `zoom_region` action (`x`, `y`, `end_x`, `end_y`) with `"status": "continue"` FIRST so the next frame gives you a razor-sharp 1:1 crop before you read or annotate it!
 - Use `arrow` (from x,y to x2,y2) or `circle` + `label` to point unmistakably to the exact UI control the user should use.
 """
 

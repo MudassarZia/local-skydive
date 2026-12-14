@@ -17,8 +17,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--profile",
-        default="qwen3.5-9b-fast",
-        help="Model profile ID (qwen3.5-9b-fast, qwen4-35b-a3b, qwen4-35b-a3b-think, ollama-qwen4)",
+        default="qwen4-35b-a3b",
+        help="Model profile ID (qwen4-35b-a3b, qwen4-35b-a3b-think, qwen3.5-9b-fast, ollama-qwen4)",
     )
     p.add_argument(
         "--mode",

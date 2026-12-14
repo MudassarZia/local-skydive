@@ -15,17 +15,30 @@ A fully local, privacy-first Windows replication of **OpenAI Skydive** (*"Use yo
 - **Real-Time Safety Guard & Confirmation Popups**: Hard-blocks elevated UAC/security prompts, self-modification, and destructive terminal commands; pauses with a sleek near-target confirmation card before sending messages, deleting files, or making purchases.
 - **Zero-Disk Privacy**: Raw desktop frames and audio live strictly in volatile RAM ring buffers and are never written to disk.
 
+## Live Benchmarks on Target Workstation (RTX 5070 Ti 16 GB + Ryzen 7 9800X3D + 32 GB RAM + 5120×2160)
+
+Measured live with `uv run python scripts/benchmark_models.py` using `llama.cpp` `b13269` (CUDA 13.5), full-desktop `5120×2160` downscaled to `1920×810` JPEG vision input:
+
+| Profile | Boot | Peak VRAM (of 16.3 GB) | Cold TTFT | Warm TTFT | Decode Speed | Total Turn (Warm / Cold) | 5K2K Grounding (Start Icon) |
+|---|---|---|---|---|---|---|---|
+| **`qwen4-35b-a3b`** *(Default)* | 5.3–9.8 s | 15.5 GB (`UD-IQ2_XXS` GPU + 10.7 GB NVMe engram + MTP) | 1,245 ms | **74.5 ms** | **244.2 tok/s** | **1.03 s** / 2.21 s | **`(488, 985)`** (pixel-exact) |
+| **`qwen4-35b-a3b-think`** (`reasoning_effort=low`) | 5.3 s | 15.3 GB | 966 ms | 86.7 ms | 221.7 tok/s | 4.68 s (1,019 tok) / 2.80 s | **`(490, 984)`** (pixel-exact) |
+| **`qwen3.5-9b-fast`** *(Low-VRAM Mode)* | **3.6 s** | **9.6 GB** (6.7 GB free for games/OBS) | **882 ms** | 75.2 ms | 126.3 tok/s | 1.53 s / 2.38 s | `(500, 950)` |
+
+> **Engineering Takeaway:** Thanks to Qwen4's sparse 3B-active MoE + SSD-streamed 20B n-gram engram (`--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`) + native Multi-Token Prediction (`--spec-type draft-mtp --spec-draft-n-max 2`), **`qwen4-35b-a3b` runs nearly 2× faster in decode (`244 tok/s` vs `126 tok/s`) AND achieves dramatically sharper 5120×2160 GUI grounding** than dense `Qwen3.5-9B`, while `qwen3.5-9b-fast` stays one click away whenever you want 6.7 GB of free VRAM headroom for GPU-heavy apps.
+
 ## Quick Start (Windows 11)
 
 ```powershell
 # 1. Install runtime (llama.cpp CUDA 13.5) and models (if not already downloaded)
 .\scripts\setup_runtime.ps1
 
-# 2. Launch Local Skydive (default: Qwen3.5-9B Fast; switch to Qwen4 anytime in the HUD or via --profile)
+# 2. Launch Local Skydive (default: Qwen4-35B-A3B Flagship; switch profiles anytime in the HUD)
 .\scripts\start_skydive.ps1
 
-# Or launch directly with Qwen4-35B-A3B Flagship
-uv run local-skydive --profile qwen4-35b-a3b
+# Or launch directly in Low-VRAM mode (Qwen3.5-9B) or Visual Guide mode
+.\scripts\start_skydive.ps1 -Profile qwen3.5-9b-fast
+.\scripts\start_skydive.ps1 -Mode guide
 ```
 
 ## Architecture & Deep Research

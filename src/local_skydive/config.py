@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -55,6 +56,23 @@ class ModelProfile(BaseModel):
         model_file = self.resolve_path(self.model_path, root)
         if not model_file or not model_file.exists():
             return False
+        # Verify all companion GGUF splits (e.g. -00001-of-00002.gguf -> -00002-of-00002.gguf)
+        if not self.engram_path:
+            m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", model_file.name)
+            if m:
+                total = int(m.group(2))
+                for idx in range(1, total + 1):
+                    split_name = re.sub(
+                        r"-\d{5}-of-\d{5}\.gguf$",
+                        f"-{idx:05d}-of-{total:05d}.gguf",
+                        model_file.name,
+                    )
+                    if not (model_file.parent / split_name).exists():
+                        return False
+        if self.engram_path:
+            engram_file = self.resolve_path(self.engram_path, root)
+            if not engram_file or not engram_file.exists():
+                return False
         if self.mmproj_path:
             mmproj_file = self.resolve_path(self.mmproj_path, root)
             if not mmproj_file or not mmproj_file.exists():
@@ -252,7 +270,7 @@ class ControlConfig(BaseModel):
 class AppConfig(BaseModel):
     """Top-level configuration for Local Skydive."""
 
-    active_profile: str = "qwen3.5-9b-fast"
+    active_profile: str = "qwen4-35b-a3b"
     llama_server_bin: str = ".runtime/llama-cpp/llama-server.exe"
     server_host: str = "127.0.0.1"
     server_port: int = 8092

@@ -12,6 +12,7 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $RuntimeDir = Join-Path $Root ".runtime\llama-cpp"
 $TmpDir = Join-Path $Root ".runtime\downloads"
+$Python = Join-Path $Root ".venv\Scripts\python.exe"
 
 New-Item -ItemType Directory -Force -Path $RuntimeDir, $TmpDir | Out-Null
 
@@ -39,17 +40,17 @@ if (-not (Test-Path (Join-Path $RuntimeDir "llama-server.exe"))) {
   Write-Host "llama-server.exe already installed in $RuntimeDir" -ForegroundColor Green
 }
 
-if ($Target -in @("all", "qwen3.5")) {
-  $q35Dir = Join-Path $Root "models\qwen3.5-9b-ud-q4-k-xl"
-  Get-ResumableFile "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-UD-Q4_K_XL.gguf" "$q35Dir\Qwen3.5-9B-UD-Q4_K_XL.gguf"
-  Get-ResumableFile "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/mmproj-BF16.gguf" "$q35Dir\mmproj-BF16.gguf"
-}
-
-if ($Target -in @("all", "qwen4")) {
-  $q4Dir = Join-Path $Root "models\qwen4-35b-a3b-ud-iq2-xxs"
-  Get-ResumableFile "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-BF16.gguf" "$q4Dir\mmproj-BF16.gguf"
-  Get-ResumableFile "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf" "$q4Dir\Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf"
-  Get-ResumableFile "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf" "$q4Dir\Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf"
+if ($Target -ne "runtime-only") {
+  if (-not (Test-Path $Python)) {
+    throw "Virtual environment not found at $Python. Run 'uv sync' first so hf_xet turbo downloads work."
+  }
+  $groups = switch ($Target) {
+    "all"     { @("qwen3.5-9b", "qwen4-35b-a3b") }
+    "qwen3.5" { @("qwen3.5-9b") }
+    "qwen4"   { @("qwen4-35b-a3b") }
+  }
+  & $Python (Join-Path $PSScriptRoot "download_models.py") @groups
+  if ($LASTEXITCODE -ne 0) { throw "Model download failed" }
 }
 
 Write-Host "Setup complete!" -ForegroundColor Green

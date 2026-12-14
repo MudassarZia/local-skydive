@@ -3,7 +3,7 @@
   Launch Local Skydive on Windows 11.
 #>
 param(
-  [string]$Profile = "qwen3.5-9b-fast",
+  [string]$Profile = "qwen4-35b-a3b",
   [ValidateSet("act", "guide")]
   [string]$Mode = "act",
   [switch]$NoVoice,

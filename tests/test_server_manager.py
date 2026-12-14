@@ -53,3 +53,23 @@ def test_qwen35_command_and_payload_reasoning_controls() -> None:
         "enable_thinking": True,
         "reasoning_effort": "low",
     }
+
+
+def test_split_gguf_is_installed_checks_all_splits_and_mmproj(tmp_path: Path) -> None:
+    cfg = AppConfig(active_profile="qwen4-35b-a3b")
+    prof = cfg.current_profile
+    q4_dir = tmp_path / "models" / "qwen4-35b-a3b-ud-iq2-xxs"
+    q4_dir.mkdir(parents=True)
+
+    # Missing everything
+    assert prof.is_installed(tmp_path) is False
+
+    # Only split 1 + mmproj -> still False because split 2 (engram) is missing!
+    (q4_dir / "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf").write_bytes(b"a")
+    (q4_dir / "mmproj-BF16.gguf").write_bytes(b"b")
+    assert prof.is_installed(tmp_path) is False
+
+    # Add split 2 -> now True!
+    (q4_dir / "Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf").write_bytes(b"c")
+    assert prof.is_installed(tmp_path) is True
+
