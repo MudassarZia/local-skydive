@@ -27,6 +27,7 @@ class SkydiveHudPill(QWidget):
     """Draggable, always-on-top, capture-excluded command dock matching OpenAI Skydive UX."""
 
     command_submitted = Signal(str)
+    resume_clicked = Signal()
     stop_clicked = Signal()
     mic_toggled = Signal(bool)
     mode_changed = Signal(str)
@@ -153,6 +154,13 @@ class SkydiveHudPill(QWidget):
         )
         cmd_row.addWidget(self._profile_combo)
 
+        self._resume_btn = QPushButton("Resume")
+        self._resume_btn.setObjectName("resumeBtn")
+        self._resume_btn.setToolTip("Resume paused task (or say/type 'resume')")
+        self._resume_btn.setVisible(False)
+        self._resume_btn.clicked.connect(self.resume_clicked.emit)
+        cmd_row.addWidget(self._resume_btn)
+
         self._stop_btn = QPushButton("STOP")
         self._stop_btn.setObjectName("stopBtn")
         self._stop_btn.clicked.connect(self.stop_clicked.emit)
@@ -210,6 +218,7 @@ class SkydiveHudPill(QWidget):
 
         clear_btn = QPushButton("Clear Overlay")
         clear_btn.setObjectName("ghostBtn")
+        clear_btn.setToolTip("Clear screen annotations and short-term session memory")
         clear_btn.clicked.connect(self.clear_overlay_clicked.emit)
         opts_row.addWidget(clear_btn)
         opts_row.addStretch(1)
@@ -274,6 +283,14 @@ class SkydiveHudPill(QWidget):
             self._profile_combo.setCurrentIndex(idx)
             self._profile_combo.blockSignals(False)
 
+    def set_mic_active(self, active: bool) -> None:
+        """Synchronize the HUD Mic button state without re-emitting mic_toggled."""
+        self._mic_active = active
+        self._mic_btn.blockSignals(True)
+        self._mic_btn.setChecked(active)
+        self._mic_btn.setText("Mic ON" if active else "Mic OFF")
+        self._mic_btn.blockSignals(False)
+
     def focus_command_input(self) -> None:
         """Summon HUD to front and focus the command bar (e.g. via global Ctrl+Alt+Space hotkey)."""
         self.show()
@@ -303,11 +320,11 @@ class SkydiveHudPill(QWidget):
                 font-weight: 600;
             }}
             QLabel#metricsLabel {{
-                color: #94A3B8;
+                color: {theme.muted_text};
                 font-size: 11px;
             }}
             QLineEdit#commandInput {{
-                background-color: rgba(255, 255, 255, 0.06);
+                background-color: {theme.input_bg};
                 color: {theme.hud_text};
                 border: 1px solid {theme.hud_border};
                 border-radius: 10px;
@@ -318,7 +335,7 @@ class SkydiveHudPill(QWidget):
                 border: 1.5px solid {theme.accent};
             }}
             QComboBox#pillCombo {{
-                background-color: rgba(255, 255, 255, 0.06);
+                background-color: {theme.input_bg};
                 color: {theme.hud_text};
                 border: 1px solid {theme.hud_border};
                 border-radius: 8px;
@@ -330,15 +347,23 @@ class SkydiveHudPill(QWidget):
                 color: {theme.hud_text};
                 border: 1px solid {theme.hud_border};
                 selection-background-color: {theme.accent};
-                selection-color: #08121E;
+                selection-color: {theme.accent_text};
                 outline: 0;
             }}
             QPushButton#accentBtn {{
                 background-color: {theme.accent};
-                color: #08121E;
+                color: {theme.accent_text};
                 border: none;
                 border-radius: 9px;
                 padding: 7px 14px;
+                font-weight: 700;
+            }}
+            QPushButton#resumeBtn {{
+                background-color: {theme.success};
+                color: {theme.success_text};
+                border: none;
+                border-radius: 9px;
+                padding: 7px 12px;
                 font-weight: 700;
             }}
             QPushButton#stopBtn {{
@@ -350,7 +375,7 @@ class SkydiveHudPill(QWidget):
                 font-weight: 700;
             }}
             QPushButton#micBtn {{
-                background-color: rgba(255, 255, 255, 0.08);
+                background-color: {theme.surface_bg};
                 color: {theme.hud_text};
                 border: 1px solid {theme.hud_border};
                 border-radius: 9px;
@@ -359,12 +384,12 @@ class SkydiveHudPill(QWidget):
             }}
             QPushButton#micBtn:checked {{
                 background-color: {theme.accent};
-                color: #08121E;
+                color: {theme.accent_text};
                 border-color: {theme.accent};
             }}
             QPushButton#ghostBtn {{
                 background-color: transparent;
-                color: #94A3B8;
+                color: {theme.muted_text};
                 border: 1px solid {theme.hud_border};
                 border-radius: 7px;
                 padding: 4px 8px;
@@ -375,7 +400,7 @@ class SkydiveHudPill(QWidget):
                 font-size: 11px;
             }}
             QProgressBar#levelBar {{
-                background-color: rgba(255, 255, 255, 0.08);
+                background-color: {theme.surface_bg};
                 border: none;
                 border-radius: 5px;
             }}
@@ -384,8 +409,8 @@ class SkydiveHudPill(QWidget):
                 border-radius: 5px;
             }}
             QPlainTextEdit#logView {{
-                background-color: rgba(0, 0, 0, 0.25);
-                color: #CBD5E1;
+                background-color: {theme.log_bg};
+                color: {theme.log_text};
                 border: 1px solid {theme.hud_border};
                 border-radius: 8px;
                 font-family: 'Cascadia Mono', 'Consolas', monospace;
@@ -409,6 +434,7 @@ class SkydiveHudPill(QWidget):
         col = dot_colors.get(state, "#38BDF8")
         self._status_dot.setStyleSheet(f"color: {col}; font-size: 14px;")
         self._status_label.setText(f"{state.value.replace('_', ' ').title()} • {detail}" if detail else state.value)
+        self._resume_btn.setVisible(state == SessionState.PAUSED_USER_OVERRIDE)
 
     def set_metrics_text(self, text: str) -> None:
         self._metrics_label.setText(text)

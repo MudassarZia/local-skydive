@@ -109,3 +109,37 @@ def test_target_window_under_cursor_and_embedded_newline_protection() -> None:
     d_nl = guard.evaluate(nl_type, discord)
     assert d_nl.verdict == SafetyVerdict.CONFIRM
     assert d_nl.rule_id == "confirm_comm_send"
+
+
+def test_extra_windows_drag_drop_and_uia_element_name_and_hotkey_aliases() -> None:
+    guard = SafetyGuard(SafetyConfig(), own_pid=4242)
+    notepad = WindowContext(hwnd=10, pid=200, process_name="notepad.exe", title="Notes")
+    term = WindowContext(hwnd=30, pid=300, process_name="WindowsTerminal.exe", title="PowerShell")
+    own_hud = WindowContext(hwnd=20, pid=4242, process_name="python.exe", title="Local Skydive")
+
+    # Drag starting on benign Notepad but dropping onto Windows Terminal must BLOCK
+    drag = ActionSpec(type=ActionType.DRAG, x=100, y=100, end_x=800, end_y=800, target_description="Move item")
+    d_term = guard.evaluate(drag, notepad, target_window=notepad, extra_windows=[term])
+    assert d_term.verdict == SafetyVerdict.BLOCK
+    assert d_term.rule_id == "block_terminal"
+
+    # Drag dropping onto own HUD must BLOCK
+    d_hud = guard.evaluate(drag, notepad, target_window=notepad, extra_windows=[own_hud])
+    assert d_hud.verdict == SafetyVerdict.BLOCK
+    assert d_hud.rule_id == "block_self_modification"
+
+    # Benign target_description with high-stakes UIA target_element_name must CONFIRM
+    benign_click = ActionSpec(type=ActionType.CLICK, x=500, y=500, target_description="Blue button")
+    d_uia = guard.evaluate(benign_click, notepad, target_element_name="Permanently Delete")
+    assert d_uia.verdict == SafetyVerdict.CONFIRM
+    assert d_uia.rule_id == "confirm_delete_target"
+
+    # Dragging onto a Trash/Delete UIA drop target must CONFIRM
+    d_drag_trash = guard.evaluate(drag, notepad, target_element_name="Trash")
+    assert d_drag_trash.verdict == SafetyVerdict.CONFIRM
+    assert d_drag_trash.rule_id == "confirm_delete_target"
+
+    # Normalized hotkey aliases still trigger confirmation
+    d_alias = guard.evaluate(ActionSpec(type=ActionType.HOTKEY, keys=["shift", "forward-delete"]), notepad)
+    assert d_alias.verdict == SafetyVerdict.CONFIRM
+    assert d_alias.rule_id == "confirm_delete_hotkey"

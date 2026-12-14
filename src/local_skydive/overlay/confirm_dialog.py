@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
@@ -10,6 +12,7 @@ from local_skydive.agent.orchestrator import ConfirmationRequest
 from local_skydive.config import ThemeConfig
 from local_skydive.models import ScreenRegion
 from local_skydive.overlay.win32_window import (
+    ScreenMapping,
     exclude_window_from_capture,
     physical_to_logical_point,
 )
@@ -25,6 +28,7 @@ class ConfirmationCard(QWidget):
         desktop: ScreenRegion,
         theme: ThemeConfig,
         logical_desktop: ScreenRegion | None = None,
+        screen_mappings: Sequence[ScreenMapping] | None = None,
     ) -> None:
         super().__init__(
             None,
@@ -35,6 +39,7 @@ class ConfirmationCard(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._desktop = desktop
         self._logical_desktop = logical_desktop or desktop
+        self._screen_mappings = list(screen_mappings) if screen_mappings is not None else None
         self._theme = theme
         self._excluded = False
         self.setFixedWidth(400)
@@ -112,18 +117,18 @@ class ConfirmationCard(QWidget):
                 font-weight: 600;
             }}
             QLabel#confirmReason {{
-                color: #94A3B8;
+                color: {theme.muted_text};
                 font-family: 'Segoe UI';
                 font-size: 11px;
             }}
             QLabel#confirmHint {{
-                color: #64748B;
+                color: {theme.hint_text};
                 font-family: 'Segoe UI';
                 font-size: 10px;
             }}
             QPushButton#approveBtn {{
                 background-color: {theme.success};
-                color: #052E16;
+                color: {theme.success_text};
                 border: none;
                 border-radius: 8px;
                 padding: 8px 14px;
@@ -149,7 +154,13 @@ class ConfirmationCard(QWidget):
 
         # Position right near the target in Qt logical coordinates without going off-screen
         w, h = self.width(), self.height()
-        lx, ly = physical_to_logical_point(req.screen_x, req.screen_y, self._desktop, self._logical_desktop)
+        lx, ly = physical_to_logical_point(
+            req.screen_x,
+            req.screen_y,
+            self._desktop,
+            self._logical_desktop,
+            screens=self._screen_mappings,
+        )
         px = max(
             self._logical_desktop.left + 20,
             min(self._logical_desktop.right - w - 20, round(lx) - w // 2),

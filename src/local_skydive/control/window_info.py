@@ -17,6 +17,7 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TOKEN_QUERY = 0x0008
 TOKEN_ELEVATION_CLASS = 20
 GA_ROOT = 2
+SW_RESTORE = 9
 
 _UIA_MODULE = None
 
@@ -67,6 +68,20 @@ user32.WindowFromPoint.argtypes = [wintypes.POINT]
 user32.WindowFromPoint.restype = wintypes.HWND
 user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
 user32.GetAncestor.restype = wintypes.HWND
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.BringWindowToTop.argtypes = [wintypes.HWND]
+user32.BringWindowToTop.restype = wintypes.BOOL
+user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+user32.AttachThreadInput.restype = wintypes.BOOL
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
 
 def _get_process_info(pid: int) -> tuple[str, bool]:
@@ -167,6 +182,73 @@ def get_window_context_at_point(px: int, py: int) -> WindowContext:
     return _window_context_for_hwnd(int(root_hwnd), include_uia=False)
 
 
+def restore_foreground_window(hwnd: int, timeout_s: float = 0.25) -> bool:
+    """Restore Windows foreground focus to `hwnd` (e.g. after a ConfirmationCard closes)."""
+    if hwnd <= 0 or not user32.IsWindow(hwnd):
+        return False
+    if int(user32.GetForegroundWindow() or 0) == hwnd:
+        return True
+
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+
+    user32.SetForegroundWindow(hwnd)
+    if int(user32.GetForegroundWindow() or 0) != hwnd:
+        # Attach briefly to the current foreground thread (often our own ConfirmationCard GUI thread)
+        # so Windows reliably transfers foreground activation back to the original target window.
+        fg_hwnd = int(user32.GetForegroundWindow() or 0)
+        cur_tid = int(kernel32.GetCurrentThreadId())
+        fg_tid = int(user32.GetWindowThreadProcessId(fg_hwnd, None)) if fg_hwnd else 0
+        target_tid = int(user32.GetWindowThreadProcessId(hwnd, None))
+        attached_fg = False
+        attached_target = False
+        try:
+            if fg_tid and fg_tid != cur_tid:
+                attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+            if target_tid and target_tid != cur_tid and target_tid != fg_tid:
+                attached_target = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached_target:
+                user32.AttachThreadInput(cur_tid, target_tid, False)
+            if attached_fg:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+    deadline = time.monotonic() + max(0.02, timeout_s)
+    while time.monotonic() < deadline:
+        if int(user32.GetForegroundWindow() or 0) == hwnd:
+            return True
+        time.sleep(0.01)
+    return int(user32.GetForegroundWindow() or 0) == hwnd
+
+
+def get_uia_element_name_at_point(px: int, py: int) -> str:
+    """Best-effort UI Automation element name directly beneath physical screen point (px, py)."""
+    try:
+        import comtypes
+        import comtypes.client
+
+        comtypes.CoInitialize()
+        try:
+            global _UIA_MODULE
+            if _UIA_MODULE is None:
+                _UIA_MODULE = comtypes.client.GetModule("UIAutomationCore.dll")
+            uia_mod = _UIA_MODULE
+            uia = comtypes.client.CreateObject(
+                "{ff48dba4-60ef-4201-aa87-54103eef594e}",
+                interface=uia_mod.IUIAutomation,
+            )
+            elem = uia.ElementFromPoint(wintypes.POINT(int(px), int(py)))
+            if not elem:
+                return ""
+            return str(elem.CurrentName or "").strip()[:120]
+        finally:
+            comtypes.CoUninitialize()
+    except Exception:
+        return ""
+
+
 def _try_collect_uia_elements(
     hwnd: int, timeout_ms: int = 150, limit: int = 35
 ) -> list[dict[str, object]]:
@@ -220,6 +302,7 @@ def _try_collect_uia_elements(
                                     "type": ctype,
                                     "cx": (int(r.left) + int(r.right)) // 2,
                                     "cy": (int(r.top) + int(r.bottom)) // 2,
+                                    "rect": (int(r.left), int(r.top), int(r.right), int(r.bottom)),
                                 }
                             )
                     child = walker.GetFirstChildElement(elem)

@@ -338,3 +338,386 @@ def test_repeated_zoom_reaims_from_full_desktop_instead_of_trapping() -> None:
     assert regions_seen[0].width >= 1000
     assert regions_seen[0].height >= 384
 
+
+def test_human_override_armed_during_thinking_pauses_and_resumes_with_history() -> None:
+    cfg = AppConfig()
+    cfg.control.action_gap_ms = 0
+    screen = _FakeScreen()
+    ctrl = _FakeController()
+    acting_transitions: list[bool] = []
+    vlm = _SequenceVLM(
+        [
+            # Step 1 executes click, then Step 2 blocks in THINKING where override fires
+            '{"thought":"Click search box","actions":[{"type":"click","x":200,"y":200,"target_description":"Search"}],"status":"continue"}',
+            '{"thought":"Would click result","actions":[{"type":"click","x":400,"y":400}],"status":"done"}',
+            # Resumed step finishes the task
+            '{"thought":"Resumed after manual intervention","actions":[{"type":"click","x":600,"y":600,"target_description":"Confirm Link"}],"status":"done"}',
+        ],
+        delay_s=0.0,
+    )
+
+    # Make the second VLM call slow so human override triggers during THINKING
+    orig_complete = vlm.complete_streaming
+    call_idx = 0
+
+    def gated_complete(messages, *, cancel_event=None, **kwargs):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 2:
+            # Verify override watch IS armed during THINKING!
+            assert acting_transitions and acting_transitions[-1] is True
+            vlm._delay_s = 1.5
+            threading.Timer(0.05, lambda: orch.trigger_human_override("Physical mouse takeover")).start()
+        else:
+            vlm._delay_s = 0.0
+        return orig_complete(messages, cancel_event=cancel_event, **kwargs)
+
+    vlm.complete_streaming = gated_complete  # type: ignore[method-assign]
+
+    orch = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(on_ai_acting_changed=acting_transitions.append),
+        window_provider=lambda **_: WindowContext(pid=50, process_name="chrome.exe", title="Chrome"),
+    )
+
+    orch.start()
+    try:
+        orch.submit_user_input("Find documentation page", source="text")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and orch.state != SessionState.PAUSED_USER_OVERRIDE:
+            time.sleep(0.02)
+
+        assert orch.state == SessionState.PAUSED_USER_OVERRIDE
+        assert orch.has_paused_task is True
+        assert acting_transitions[-1] is False
+        assert len(ctrl.events) == 1  # Only step 1 ran before pause
+
+        # Resume via voice "continue"
+        orch.submit_user_input("continue", source="voice")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and (orch.state != SessionState.IDLE or len(ctrl.events) < 2):
+            time.sleep(0.02)
+
+        assert orch.state == SessionState.IDLE
+        assert orch.has_paused_task is False
+        assert len(ctrl.events) == 2
+        # Verify the resumed VLM call received original goal + prior click + resume context!
+        resumed_prompt = str(vlm.received_messages[-1][1]["content"][0]["text"])
+        assert "Goal: Find documentation page" in resumed_prompt
+        assert "click@(200,200) Search" in resumed_prompt
+        assert "resumed the task" in resumed_prompt
+    finally:
+        orch.stop()
+
+
+def test_guide_mode_never_arms_override_and_confirm_pauses_override_watch() -> None:
+    cfg = AppConfig(initial_mode="guide")
+    cfg.control.action_gap_ms = 0
+    screen = _FakeScreen()
+    ctrl = _FakeController()
+    acting_events: list[bool] = []
+    vlm = _SequenceVLM(
+        [
+            '{"annotations":[{"kind":"circle","x":500,"y":500,"text":"Here"}],"actions":[],"status":"done"}'
+        ]
+    )
+    orch = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(on_ai_acting_changed=acting_events.append),
+        window_provider=lambda **_: WindowContext(pid=50, process_name="chrome.exe", title="Chrome"),
+    )
+    orch.run_task("Show me the search box")
+    assert True not in acting_events
+
+    # Switch to ACT mode with a CONFIRM-gated action: watch arms, disarms for confirmation, re-arms, then disarms
+    acting_events.clear()
+    orch.set_mode(InteractionMode.ACT)
+    orch.vlm = _SequenceVLM(  # type: ignore[assignment]
+        ['{"actions":[{"type":"click","x":500,"y":500,"target_description":"Send Email"}],"status":"done"}']
+    )
+
+    def approve_confirm(_req: ConfirmationRequest) -> None:
+        # Must be disarmed while user interacts with ConfirmationCard!
+        assert acting_events[-1] is False
+        threading.Timer(0.02, lambda: orch.resolve_confirmation(True)).start()
+
+    orch.callbacks.on_confirmation_request = approve_confirm
+    orch.run_task("Send email")
+    assert acting_events == [True, False, True, False]
+    assert len(ctrl.events) == 1
+
+
+def test_short_term_session_memory_preserved_for_followups_and_cleared_on_stop_or_clear() -> None:
+    cfg = AppConfig()
+    cfg.control.action_gap_ms = 0
+    screen = _FakeScreen()
+    ctrl = _FakeController()
+    vlm = _SequenceVLM(
+        [
+            '{"speech":"Opened Tokyo weather results.","actions":[{"type":"type_text","text":"tokyo weather","press_enter":true}],"status":"done"}',
+            '{"actions":[{"type":"click","x":300,"y":400,"target_description":"Second Link"}],"status":"done"}',
+            '{"actions":[],"status":"done"}',
+        ]
+    )
+    orch = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        window_provider=lambda **_: WindowContext(pid=50, process_name="chrome.exe", title="Chrome"),
+    )
+
+    # First task completes and saves short-term memory
+    orch.run_task("Search Tokyo weather")
+    assert len(orch.session_memory) == 1
+
+    # Follow-up task sees first task's goal, action, and speech in prompt
+    orch.run_task("Now click the second link")
+    followup_prompt = str(vlm.received_messages[1][1]["content"][0]["text"])
+    assert "Recent session memory" in followup_prompt
+    assert "Search Tokyo weather" in followup_prompt
+    assert "Opened Tokyo weather results." in followup_prompt
+    assert len(orch.session_memory) == 2
+
+    # Clear session memory wipes it
+    orch.clear_session_memory()
+    assert orch.session_memory == []
+
+    # Re-populate, then abort_session (Stop / Escx2) also wipes memory
+    orch.run_task("Another request")
+    assert len(orch.session_memory) == 1
+    orch.abort_session("Stop clicked")
+    assert orch.session_memory == []
+    assert orch.has_paused_task is False
+
+
+def test_confirmation_restores_foreground_focus_before_keyboard_actions() -> None:
+    cfg = AppConfig()
+    cfg.control.action_gap_ms = 0
+    screen = _FakeScreen()
+    call_order: list[str] = []
+
+    class _TrackingCtrl(_FakeController):
+        def type_text(self, text: str, press_enter: bool = False) -> None:
+            call_order.append(f"type_text:{text}")
+            super().type_text(text, press_enter=press_enter)
+
+        def hotkey(self, keys: list[str]) -> None:
+            call_order.append(f"hotkey:{'+'.join(keys)}")
+            super().hotkey(keys)
+
+    ctrl = _TrackingCtrl()
+    restore_result = True
+
+    def fake_restore(hwnd: int) -> bool:
+        call_order.append(f"restore:{hwnd}")
+        return restore_result
+
+    vlm = _SequenceVLM(
+        [
+            '{"actions":[{"type":"type_text","text":"hello team","press_enter":true}],"status":"done"}',
+            '{"actions":[{"type":"hotkey","keys":["shift","delete"]}],"status":"done"}',
+        ]
+    )
+    orch = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(
+            on_confirmation_request=lambda _r: threading.Timer(0.02, lambda: orch.resolve_confirmation(True)).start()
+        ),
+        window_provider=lambda **_: WindowContext(hwnd=12345, pid=50, process_name="Discord.exe", title="#general"),
+        window_focus_restorer=fake_restore,
+    )
+
+    # 1. Approved TYPE_TEXT restores foreground focus to hwnd=12345 BEFORE typing
+    orch.run_task("Send hello team")
+    assert call_order == ["restore:12345", "type_text:hello team"]
+
+    # 2. If focus restoration fails (e.g. target window disappeared), approved HOTKEY is safely aborted!
+    call_order.clear()
+    ctrl.events.clear()
+    restore_result = False
+    orch.run_task("Delete selected item")
+    assert call_order == ["restore:12345"]
+    assert ctrl.events == []
+
+
+def test_orchestrator_passes_uia_target_element_name_and_drag_drop_window_to_safety_guard() -> None:
+    cfg = AppConfig()
+    cfg.control.action_gap_ms = 0
+    screen = _FakeScreen(1000, 1000)
+    ctrl = _FakeController()
+
+    # 1. Model gives vague benign target_description, but UIA rect at (500, 500) is "Send Payment"
+    vlm_uia = _SequenceVLM(
+        ['{"actions":[{"type":"click","x":500,"y":500,"target_description":"Blue button"}],"status":"done"}']
+    )
+    confirm_reqs: list[ConfirmationRequest] = []
+    orch = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_uia,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(
+            on_confirmation_request=lambda req: (
+                confirm_reqs.append(req),
+                threading.Timer(0.02, lambda: orch.resolve_confirmation(False)).start(),
+            )
+        ),
+        window_provider=lambda **_: WindowContext(
+            hwnd=10,
+            pid=50,
+            process_name="chrome.exe",
+            title="Checkout",
+            ui_elements=[{"name": "Send Payment", "cx": 500, "cy": 500, "rect": (460, 480, 540, 520)}],
+        ),
+    )
+    orch.run_task("Click the blue button")
+    assert len(confirm_reqs) == 1
+    assert "Send Payment" in confirm_reqs[0].decision.reason
+    assert ctrl.events == []
+
+    # 2. DRAG starts on benign Notepad (100, 100) and drops onto WindowsTerminal.exe (800, 800) -> BLOCKED!
+    vlm_drag = _SequenceVLM(
+        ['{"actions":[{"type":"drag","x":100,"y":100,"end_x":800,"end_y":800,"target_description":"Drag note"}],"status":"done"}']
+    )
+    notepad = WindowContext(hwnd=10, pid=50, process_name="notepad.exe", title="Notepad")
+    terminal = WindowContext(hwnd=30, pid=99, process_name="WindowsTerminal.exe", title="PowerShell")
+    orch_drag = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_drag,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        window_provider=lambda **_: notepad,
+        point_window_provider=lambda px, _py: terminal if px >= 500 else notepad,
+    )
+    orch_drag.run_task("Drag file across windows")
+    assert ctrl.events == []
+
+
+def test_unsupported_hotkey_does_not_crash_orchestrator_into_error(monkeypatch) -> None:
+    from local_skydive.control import win32_input
+    from local_skydive.control.win32_input import Win32Controller
+
+    monkeypatch.setattr(win32_input, "_send_inputs", lambda inputs: len(inputs))
+    cfg = AppConfig()
+    cfg.control.action_gap_ms = 0
+    screen = _FakeScreen()
+    vlm = _SequenceVLM(
+        ['{"actions":[{"type":"hotkey","keys":["ctrl","nonexistent_key_xyz"]}],"status":"done"}']
+    )
+    logs: list[str] = []
+    orch = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm,  # type: ignore[arg-type]
+        controller=Win32Controller(config=cfg.control),
+        callbacks=OrchestratorCallbacks(on_log=logs.append),
+        window_provider=lambda **_: WindowContext(pid=50, process_name="notepad.exe", title="Notepad"),
+    )
+    orch.run_task("Press invalid shortcut")
+    assert orch.state == SessionState.IDLE
+    assert any("Skipped unsupported" in line for line in logs)
+
+
+def test_override_interrupts_action_gap_and_wait_and_followup_folds_paused_memory() -> None:
+    from local_skydive.agent.orchestrator import MAX_SESSION_MEMORY
+
+    cfg = AppConfig()
+    cfg.control.action_gap_ms = 500  # Long gap to prove _interruptible_sleep exits immediately
+    screen = _FakeScreen()
+    ctrl = _FakeController()
+    vlm = _SequenceVLM(
+        [
+            '{"actions":[{"type":"click","x":100,"y":100,"target_description":"Item 1"},{"type":"click","x":200,"y":200,"target_description":"Item 2"}],"status":"done"}',
+            '{"actions":[],"status":"done"}',
+        ]
+    )
+
+    orch = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        window_provider=lambda **_: WindowContext(pid=50, process_name="notepad.exe", title="Notepad"),
+    )
+
+    # Trigger human override 30ms into the 500ms action_gap after first click
+    orig_click = ctrl.click
+
+    def click_then_override(*args, **kwargs):
+        orig_click(*args, **kwargs)
+        threading.Timer(0.03, lambda: orch.trigger_human_override("Mouse moved during action_gap")).start()
+
+    ctrl.click = click_then_override  # type: ignore[method-assign]
+    t0 = time.monotonic()
+    orch.run_task("Click two items")
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 0.35  # Exited immediately instead of sleeping full 500ms!
+    assert len(ctrl.events) == 1  # Second click did NOT execute
+    assert orch.state == SessionState.PAUSED_USER_OVERRIDE
+    assert orch.has_paused_task is True
+
+    # Starting a NEW task instead of resuming folds paused task into short-term memory
+    orch.run_task("Do something else instead")
+    assert orch.has_paused_task is False
+    second_prompt = str(vlm.received_messages[1][1]["content"][0]["text"])
+    assert "Paused goal: 'Click two items'" in second_prompt
+
+    # Bounded session memory never exceeds MAX_SESSION_MEMORY
+    orch.vlm = _SequenceVLM(['{"actions":[],"status":"done"}'] * (MAX_SESSION_MEMORY + 5))  # type: ignore[assignment]
+    for i in range(MAX_SESSION_MEMORY + 5):
+        orch.run_task(f"Task #{i}")
+    assert len(orch.session_memory) == MAX_SESSION_MEMORY
+    assert f"Task #{MAX_SESSION_MEMORY + 4}" in orch.session_memory[-1]
+
+
+def test_point_element_provider_fallback_triggers_confirm_and_midtask_mode_switch_disarms() -> None:
+    cfg = AppConfig()
+    cfg.control.action_gap_ms = 0
+    screen = _FakeScreen(1000, 1000)
+    ctrl = _FakeController()
+    acting_events: list[bool] = []
+    confirm_reqs: list[ConfirmationRequest] = []
+
+    # Empty window.ui_elements forces fallback to point_element_provider -> returns "Delete Account"
+    vlm = _SequenceVLM(
+        ['{"actions":[{"type":"click","x":500,"y":500,"target_description":"Button"}],"status":"done"}']
+    )
+    orch = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(
+            on_ai_acting_changed=acting_events.append,
+            on_confirmation_request=lambda req: (
+                confirm_reqs.append(req),
+                threading.Timer(0.02, lambda: orch.resolve_confirmation(False)).start(),
+            ),
+        ),
+        window_provider=lambda **_: WindowContext(hwnd=10, pid=50, process_name="chrome.exe", title="Settings"),
+        point_element_provider=lambda _x, _y: "Delete Account",
+    )
+    orch.run_task("Click button")
+    assert len(confirm_reqs) == 1
+    assert "Delete Account" in confirm_reqs[0].decision.reason
+    assert ctrl.events == []
+
+    # Switching ACT -> GUIDE mid-task immediately disarms human-override watch
+    acting_events.clear()
+    vlm_slow = _SequenceVLM(['{"actions":[],"status":"done"}'], delay_s=0.15)
+    orch.vlm = vlm_slow  # type: ignore[assignment]
+    threading.Timer(0.04, lambda: orch.set_mode(InteractionMode.GUIDE)).start()
+    orch.run_task("Observe")
+    assert acting_events == [True, False]
+

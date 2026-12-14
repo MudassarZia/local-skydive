@@ -34,7 +34,7 @@ A naive local stack loads STT + TTS + VLM onto the GPU, starving VRAM and causin
 - **Voice Pipeline (CPU, 0 MB VRAM)**:
   - **VAD**: Low-overhead energy + adaptive noise-floor / optional Silero VAD on CPU.
   - **STT**: `faster-whisper` (`small.en` / `base.en`, `int8` on CPU) — completes in ~150–300 ms on Ryzen 7 9800X3D with **zero VRAM cost**.
-  - **TTS**: Local streaming speech synthesis (`kokoro-onnx` optional, zero-dependency Windows native SAPI fallback) with instant barge-in cancellation.
+  - **TTS**: Local streaming speech synthesis (optional `kokoro-onnx` neural TTS when `models/kokoro/kokoro-v1.0.onnx` + `voices-v1.0.bin` are installed, with automatic zero-dependency Windows native SAPI fallback) with instant barge-in cancellation.
 
 ### Model Evaluation: Qwen4-35B-A3B vs Qwen3.5-9B
 
@@ -76,5 +76,5 @@ A naive local stack loads STT + TTS + VLM onto the GPU, starving VRAM and causin
    - To preserve precision on a 5120×2160 monitor without blowing up vision token counts, full-screen frames are downscaled with preserved aspect ratio (default `1920×810` for 21:9, or active-window capture), AND the model has a built-in **`zoom_region(x1, y1, x2, y2)`** tool that captures a crisp 1:1 crop and maps subsequent clicks back into exact virtual screen coordinates!
    - Win32 `SendInput` uses `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` normalized across `SM_XVIRTUALSCREEN..SM_CXVIRTUALSCREEN` with `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`.
 3. **Distinguishing Synthetic AI Input from Human Input**:
-   - Low-level Win32 hooks (`WH_MOUSE_LL`, `WH_KEYBOARD_LL`) check `LLMHF_INJECTED` (bit `0x01`) and `LLKHF_INJECTED` (bit `0x10`).
-   - Only **non-injected** physical mouse movement exceeding a small jitter threshold (28 px) or physical keystrokes trigger instant human takeover, preventing false positives during AI execution.
+   - Low-level Win32 hooks (`WH_MOUSE_LL`, `WH_KEYBOARD_LL`) check `LLMHF_INJECTED` (bit `0x01`) and `LLKHF_INJECTED` (bit `0x10`), and remain armed throughout active `ACT`-mode tasks (`SEEING`, `THINKING`, `ACTING`, `action_gap`, `wait_for_settle`; paused during `WAITING_CONFIRMATION` and never armed in `GUIDE` mode).
+   - Input targeting Local Skydive's own interactive HUD windows is ignored for human override (so users can click STOP, adjust settings, or type live redirects without false pauses), while physical mouse/keyboard input on other apps pauses into `PAUSED_USER_OVERRIDE` with full goal/history preservation and one-click/voice **Resume**.

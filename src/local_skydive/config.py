@@ -177,6 +177,20 @@ def default_model_profiles() -> dict[str, ModelProfile]:
     }
 
 
+def _relative_luminance(hex_color: str) -> float:
+    """Return approximate sRGB luminance in [0.0, 1.0] for a #RRGGBB color."""
+    raw = hex_color.strip().lstrip("#")
+    if len(raw) != 6:
+        return 0.0
+    try:
+        r = int(raw[0:2], 16) / 255.0
+        g = int(raw[2:4], 16) / 255.0
+        b = int(raw[4:6], 16) / 255.0
+    except ValueError:
+        return 0.0
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
 class ThemeConfig(BaseModel):
     """Customizable Skydive HUD & overlay color theme."""
 
@@ -188,6 +202,42 @@ class ThemeConfig(BaseModel):
     highlight: str = "#F59E0B"
     danger: str = "#EF4444"
     success: str = "#22C55E"
+
+    @property
+    def is_light(self) -> bool:
+        return _relative_luminance(self.hud_bg) >= 0.55
+
+    @property
+    def muted_text(self) -> str:
+        return "#334155" if self.is_light else "#94A3B8"
+
+    @property
+    def hint_text(self) -> str:
+        return "#475569" if self.is_light else "#64748B"
+
+    @property
+    def input_bg(self) -> str:
+        return "#FFFFFF" if self.is_light else "rgba(255, 255, 255, 0.06)"
+
+    @property
+    def surface_bg(self) -> str:
+        return "#E2E8F0" if self.is_light else "rgba(255, 255, 255, 0.08)"
+
+    @property
+    def log_bg(self) -> str:
+        return "#F1F5F9" if self.is_light else "rgba(0, 0, 0, 0.25)"
+
+    @property
+    def log_text(self) -> str:
+        return "#0F172A" if self.is_light else "#CBD5E1"
+
+    @property
+    def accent_text(self) -> str:
+        return "#FFFFFF" if _relative_luminance(self.accent) < 0.45 else "#08121E"
+
+    @property
+    def success_text(self) -> str:
+        return "#FFFFFF" if _relative_luminance(self.success) < 0.45 else "#052E16"
 
 
 PRESET_THEMES: dict[str, ThemeConfig] = {
@@ -254,12 +304,17 @@ class VoiceConfig(BaseModel):
     stt_compute_type: str = "int8"
     sample_rate: int = 16000
     vad_energy_threshold: float = 0.015
+    vad_onset_frames: int = Field(default=3, ge=1, le=15)  # Consecutive 30ms voiced frames before barge-in
     silence_duration_s: float = 0.75
     min_speech_duration_s: float = 0.25
     tts_enabled: bool = True
     tts_engine: Literal["auto", "kokoro", "sapi", "none"] = "auto"
     tts_rate: int = 2  # Windows SAPI speech rate (-10..10)
-    tts_echo_guard: bool = True  # Raise VAD threshold while SAPI speaks to avoid self-echo loops
+    tts_echo_guard: bool = True  # Raise VAD threshold while TTS speaks to avoid self-echo loops
+    kokoro_model_path: str = "models/kokoro/kokoro-v1.0.onnx"
+    kokoro_voices_path: str = "models/kokoro/voices-v1.0.bin"
+    kokoro_voice: str = "af_heart"
+    kokoro_speed: float = Field(default=1.05, ge=0.5, le=2.0)
 
 
 class ControlConfig(BaseModel):

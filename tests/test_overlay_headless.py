@@ -5,10 +5,14 @@ from __future__ import annotations
 import os
 import sys
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 
 from local_skydive.agent.orchestrator import ConfirmationRequest
 from local_skydive.config import PRESET_THEMES, AppConfig
+from local_skydive.control.window_info import (
+    get_foreground_window_context,
+    restore_foreground_window,
+)
 from local_skydive.models import (
     ActionSpec,
     ActionType,
@@ -20,10 +24,12 @@ from local_skydive.models import (
     ScreenRegion,
     SessionState,
 )
+from local_skydive.overlay.app import LocalSkydiveApp
 from local_skydive.overlay.canvas import SkydiveOverlayCanvas
 from local_skydive.overlay.confirm_dialog import ConfirmationCard
 from local_skydive.overlay.hud import SkydiveHudPill
 from local_skydive.overlay.win32_window import (
+    ScreenMapping,
     exclude_window_from_capture,
     physical_to_logical_point,
 )
@@ -102,4 +108,142 @@ def test_overlay_canvas_hud_and_confirm_card_render_cleanly() -> None:
         confirm.close()
         hud.close()
         canvas.close()
+        app.processEvents()
+
+
+def test_mixed_dpi_multi_monitor_physical_to_logical_mapping() -> None:
+    # Monitor 1: 4K @ 150% DPI (3840x2160 -> 2560x1440)
+    # Monitor 2: 1080p @ 100% DPI right of Monitor 1 (1920x1080 -> 1920x1080)
+    m1 = ScreenMapping(
+        physical=ScreenRegion(left=0, top=0, width=3840, height=2160),
+        logical=ScreenRegion(left=0, top=0, width=2560, height=1440),
+        dpr=1.5,
+    )
+    m2_packed = ScreenMapping(
+        physical=ScreenRegion(left=3840, top=0, width=1920, height=1080),
+        logical=ScreenRegion(left=2560, top=0, width=1920, height=1080),
+        dpr=1.0,
+    )
+    phys_all = ScreenRegion(left=0, top=0, width=5760, height=2160)
+    logi_all = ScreenRegion(left=0, top=0, width=4480, height=1440)
+
+    # Center of Monitor 1 (150%): (1920, 1080) -> (1280, 720)
+    lx1, ly1 = physical_to_logical_point(1920, 1080, phys_all, logi_all, screens=[m1, m2_packed])
+    assert abs(lx1 - 1280.0) < 0.01
+    assert abs(ly1 - 720.0) < 0.01
+
+    # Center of Monitor 2 (100%): (3840 + 960, 540) -> (2560 + 960, 540) = (3520, 540)
+    # (Uniform virtual-desktop scaling would wrongly produce ~3733.3!)
+    lx2, ly2 = physical_to_logical_point(4800, 540, phys_all, logi_all, screens=[m1, m2_packed])
+    assert abs(lx2 - 3520.0) < 0.01
+    assert abs(ly2 - 540.0) < 0.01
+
+    # Negative-origin left monitor @ 100% beside primary 4K @ 150%
+    m_left = ScreenMapping(
+        physical=ScreenRegion(left=-1920, top=0, width=1920, height=1080),
+        logical=ScreenRegion(left=-1920, top=0, width=1920, height=1080),
+        dpr=1.0,
+    )
+    lx_neg, ly_neg = physical_to_logical_point(-960, 540, phys_all, logi_all, screens=[m_left, m1])
+    assert abs(lx_neg - (-960.0)) < 0.01
+    assert abs(ly_neg - 540.0) < 0.01
+
+
+def test_high_contrast_light_theme_readability_and_resume_button() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "windows")
+    app = QApplication.instance() or QApplication(sys.argv)
+    desktop = ScreenRegion(left=0, top=0, width=1920, height=1080)
+    light = PRESET_THEMES["High Contrast Light"]
+    cfg = AppConfig(theme=light)
+
+    hud = SkydiveHudPill(cfg, desktop)
+    confirm = ConfirmationCard(desktop, light)
+    try:
+        hud_qss = hud.styleSheet()
+        confirm_qss = confirm.styleSheet()
+        # No hardcoded light-on-light dark-mode colors in High Contrast Light theme!
+        assert "#CBD5E1" not in hud_qss
+        assert "rgba(255, 255, 255, 0.06)" not in hud_qss
+        assert "color: #94A3B8" not in hud_qss
+        assert "color: #94A3B8" not in confirm_qss
+        assert "#0F172A" in hud_qss
+        assert "#334155" in hud_qss
+        assert "#334155" in confirm_qss
+
+        # Resume button appears ONLY in PAUSED_USER_OVERRIDE and emits resume_clicked
+        assert hud._resume_btn.isHidden() is True
+        hud.set_state(SessionState.PAUSED_USER_OVERRIDE, "Paused — user has control")
+        assert hud._resume_btn.isHidden() is False
+        resumed = []
+        hud.resume_clicked.connect(lambda: resumed.append(True))
+        hud._resume_btn.click()
+        assert resumed == [True]
+        hud.set_state(SessionState.IDLE, "Ready")
+        assert hud._resume_btn.isHidden() is True
+        app.processEvents()
+    finally:
+        confirm.close()
+        hud.close()
+        app.processEvents()
+
+
+def test_mic_toggle_reverts_when_voice_listener_fails_to_start(monkeypatch) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "windows")
+    cfg = AppConfig()
+    cfg.voice.enabled = False
+    cfg.voice.tts_enabled = False
+    skydive_app = LocalSkydiveApp(cfg, launch_server=False, persist_prefs=False)
+    try:
+        monkeypatch.setattr(skydive_app.voice_listener, "start", lambda: False)
+        skydive_app.hud._mic_btn.setChecked(True)
+        assert skydive_app.hud._mic_btn.isChecked() is False
+        assert skydive_app.hud._mic_btn.text() == "Mic OFF"
+        assert skydive_app.config.voice.enabled is False
+
+        # Clicking HUD Clear Overlay clears both overlay annotations AND orchestrator session memory
+        skydive_app.orchestrator._session_memory.append("Goal: 'Prior request'")
+        assert len(skydive_app.orchestrator.session_memory) == 1
+        skydive_app.hud.clear_overlay_clicked.emit()
+        assert skydive_app.orchestrator.session_memory == []
+    finally:
+        skydive_app.confirm_card.close()
+        skydive_app.hud.close()
+        skydive_app.canvas.close()
+        skydive_app.qt_app.processEvents()
+
+
+def test_restore_foreground_window_recovers_focus_after_confirmation_card() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "windows")
+    app = QApplication.instance() or QApplication(sys.argv)
+    desktop = ScreenRegion(left=0, top=0, width=1920, height=1080)
+    target = QWidget()
+    target.setWindowTitle("Target App Window")
+    target.resize(300, 200)
+    confirm = ConfirmationCard(desktop, PRESET_THEMES["Midnight Cyan"])
+    try:
+        target.show()
+        target.activateWindow()
+        app.processEvents()
+        target_hwnd = int(target.winId())
+
+        # ConfirmationCard steals foreground activation via activateWindow()
+        confirm.show_request(
+            ConfirmationRequest(
+                action=ActionSpec(type=ActionType.TYPE_TEXT, text="hi", press_enter=True),
+                decision=SafetyDecision(verdict=SafetyVerdict.CONFIRM, reason="Send message"),
+                screen_x=500,
+                screen_y=500,
+            )
+        )
+        app.processEvents()
+        confirm.hide()
+        app.processEvents()
+
+        # Restoring target_hwnd returns Windows foreground focus back to target!
+        assert restore_foreground_window(target_hwnd, timeout_s=0.35) is True
+        fg = get_foreground_window_context(include_uia=False)
+        assert fg.hwnd == target_hwnd
+    finally:
+        confirm.close()
+        target.close()
         app.processEvents()

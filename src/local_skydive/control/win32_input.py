@@ -41,42 +41,123 @@ KEYEVENTF_UNICODE = 0x0004
 
 WHEEL_DELTA = 120
 
-# Common Windows Virtual-Key codes
+# Common Windows Virtual-Key codes (including frequent VLM/LLM key aliases)
 VK_MAP: dict[str, int] = {
     "backspace": 0x08,
+    "back_space": 0x08,
+    "bksp": 0x08,
+    "bs": 0x08,
     "tab": 0x09,
     "enter": 0x0D,
     "return": 0x0D,
+    "ret": 0x0D,
+    "cr": 0x0D,
     "shift": 0x10,
+    "lshift": 0x10,
+    "shift_l": 0x10,
+    "left_shift": 0x10,
+    "rshift": 0x10,
+    "shift_r": 0x10,
+    "right_shift": 0x10,
     "ctrl": 0x11,
     "control": 0x11,
+    "lctrl": 0x11,
+    "ctrl_l": 0x11,
+    "control_l": 0x11,
+    "left_ctrl": 0x11,
+    "left_control": 0x11,
+    "rctrl": 0x11,
+    "ctrl_r": 0x11,
+    "control_r": 0x11,
+    "right_ctrl": 0x11,
+    "right_control": 0x11,
     "alt": 0x12,
     "menu": 0x12,
+    "option": 0x12,
+    "opt": 0x12,
+    "lalt": 0x12,
+    "alt_l": 0x12,
+    "left_alt": 0x12,
+    "option_l": 0x12,
+    "ralt": 0x12,
+    "alt_r": 0x12,
+    "right_alt": 0x12,
+    "option_r": 0x12,
+    "altgr": 0x12,
     "pause": 0x13,
     "capslock": 0x14,
+    "caps_lock": 0x14,
+    "caps": 0x14,
     "esc": 0x1B,
     "escape": 0x1B,
     "space": 0x20,
+    "spacebar": 0x20,
+    "space_bar": 0x20,
     "pageup": 0x21,
+    "page_up": 0x21,
     "pgup": 0x21,
+    "pg_up": 0x21,
+    "prior": 0x21,
     "pagedown": 0x22,
+    "page_down": 0x22,
     "pgdn": 0x22,
+    "pg_dn": 0x22,
+    "pgdown": 0x22,
+    "next": 0x22,
     "end": 0x23,
     "home": 0x24,
     "left": 0x25,
+    "arrow_left": 0x25,
+    "left_arrow": 0x25,
+    "arrowleft": 0x25,
+    "leftarrow": 0x25,
     "up": 0x26,
+    "arrow_up": 0x26,
+    "up_arrow": 0x26,
+    "arrowup": 0x26,
+    "uparrow": 0x26,
     "right": 0x27,
+    "arrow_right": 0x27,
+    "right_arrow": 0x27,
+    "arrowright": 0x27,
+    "rightarrow": 0x27,
     "down": 0x28,
+    "arrow_down": 0x28,
+    "down_arrow": 0x28,
+    "arrowdown": 0x28,
+    "downarrow": 0x28,
     "printscreen": 0x2C,
+    "print_screen": 0x2C,
+    "prtsc": 0x2C,
+    "prtscn": 0x2C,
+    "prtscr": 0x2C,
+    "snapshot": 0x2C,
     "insert": 0x2D,
+    "ins": 0x2D,
     "delete": 0x2E,
     "del": 0x2E,
+    "forward_delete": 0x2E,
     "win": 0x5B,
     "lwin": 0x5B,
+    "win_l": 0x5B,
+    "left_win": 0x5B,
+    "windows": 0x5B,
+    "windows_l": 0x5B,
     "super": 0x5B,
+    "super_l": 0x5B,
     "cmd": 0x5B,
+    "command": 0x5B,
+    "meta": 0x5B,
+    "meta_l": 0x5B,
     "rwin": 0x5C,
+    "win_r": 0x5C,
+    "right_win": 0x5C,
+    "windows_r": 0x5C,
+    "super_r": 0x5C,
+    "meta_r": 0x5C,
     "apps": 0x5D,
+    "context_menu": 0x5D,
+    "contextmenu": 0x5D,
     "f1": 0x70,
     "f2": 0x71,
     "f3": 0x72,
@@ -89,18 +170,53 @@ VK_MAP: dict[str, int] = {
     "f10": 0x79,
     "f11": 0x7A,
     "f12": 0x7B,
+    "f13": 0x7C,
+    "f14": 0x7D,
+    "f15": 0x7E,
+    "f16": 0x7F,
+    "f17": 0x80,
+    "f18": 0x81,
+    "f19": 0x82,
+    "f20": 0x83,
+    "f21": 0x84,
+    "f22": 0x85,
+    "f23": 0x86,
+    "f24": 0x87,
+    "numlock": 0x90,
+    "num_lock": 0x90,
+    "scrolllock": 0x91,
+    "scroll_lock": 0x91,
+    "volume_mute": 0xAD,
+    "volume_down": 0xAE,
+    "volume_up": 0xAF,
+    "media_next": 0xB0,
+    "media_prev": 0xB1,
+    "media_play_pause": 0xB3,
     "minus": 0xBD,
+    "dash": 0xBD,
+    "hyphen": 0xBD,
     "equal": 0xBB,
+    "equals": 0xBB,
     "plus": 0xBB,
     "comma": 0xBC,
     "period": 0xBE,
+    "dot": 0xBE,
     "slash": 0xBF,
+    "forward_slash": 0xBF,
     "semicolon": 0xBA,
     "quote": 0xDE,
+    "apostrophe": 0xDE,
     "bracketleft": 0xDB,
+    "left_bracket": 0xDB,
+    "lbracket": 0xDB,
     "bracketright": 0xDD,
+    "right_bracket": 0xDD,
+    "rbracket": 0xDD,
     "backslash": 0xDC,
+    "back_slash": 0xDC,
     "grave": 0xC0,
+    "backtick": 0xC0,
+    "tilde": 0xC0,
 }
 
 EXTENDED_VKS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0x5D}
@@ -153,6 +269,17 @@ class INPUT(ctypes.Structure):
     ]
 
 
+# Explicit 64-bit-safe Win32 ctypes signatures to avoid pointer/handle truncation on x64 Windows
+user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+user32.SendInput.restype = wintypes.UINT
+user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+user32.GetCursorPos.restype = wintypes.BOOL
+user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+user32.VkKeyScanW.restype = ctypes.c_short
+
+
 def enable_per_monitor_dpi_awareness() -> None:
     """Enable Per-Monitor V2 DPI awareness so 5120x2160 coordinates are always physical pixels."""
     try:
@@ -173,16 +300,25 @@ def get_cursor_position() -> tuple[int, int]:
 
 def resolve_vk(key: str) -> int:
     """Resolve a human-readable key name into a Windows Virtual-Key code."""
-    k = key.strip().lower()
-    if k in VK_MAP:
-        return VK_MAP[k]
-    if len(k) == 1:
-        ch = k.upper()
+    if key == " ":
+        return 0x20
+    raw = key.strip().lower()
+    if raw in VK_MAP:
+        return VK_MAP[raw]
+    normalized = raw.replace("-", "_").replace(" ", "_")
+    if normalized in VK_MAP:
+        return VK_MAP[normalized]
+    compact = normalized.replace("_", "")
+    if compact in VK_MAP:
+        return VK_MAP[compact]
+    if len(raw) == 1:
+        ch = raw.upper()
         if "A" <= ch <= "Z" or "0" <= ch <= "9":
             return ord(ch)
-        res = user32.VkKeyScanW(ord(k))
-        if res != -1:
-            return res & 0xFF
+        if ord(raw) <= 0xFFFF:
+            res = int(user32.VkKeyScanW(raw))
+            if res != -1:
+                return res & 0xFF
     raise ValueError(f"Unsupported key name: {key!r}")
 
 
@@ -385,31 +521,40 @@ class Win32Controller:
             time.sleep(0.02)
             self.hotkey(["enter"])
 
-    def hotkey(self, keys: list[str]) -> None:
-        """Press a key chord (e.g. ['ctrl', 'c'] or ['win', 'r']) cleanly."""
+    def hotkey(self, keys: list[str]) -> bool:
+        """Press a key chord (e.g. ['ctrl', 'c'] or ['win', 'r']) cleanly.
+
+        Returns True if the chord executed, False if aborted or if any key is unsupported.
+        Always releases every key pressed down even on error or mid-chord abort.
+        """
         if not keys or self._aborted():
-            return
-        vks = [resolve_vk(k) for k in keys]
-        downs = [
-            INPUT(
-                type=INPUT_KEYBOARD,
-                ki=KEYBDINPUT(
-                    wVk=vk,
-                    dwFlags=KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0,
-                ),
-            )
-            for vk in vks
-        ]
-        ups = [
-            INPUT(
-                type=INPUT_KEYBOARD,
-                ki=KEYBDINPUT(
-                    wVk=vk,
-                    dwFlags=KEYEVENTF_KEYUP | (KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0),
-                ),
-            )
-            for vk in reversed(vks)
-        ]
-        _send_inputs(downs)
-        time.sleep(0.025)
-        _send_inputs(ups)
+            return False
+        try:
+            vks = [resolve_vk(k) for k in keys]
+        except ValueError:
+            return False
+
+        pressed: list[int] = []
+        try:
+            for vk in vks:
+                if self._aborted():
+                    return False
+                flags = KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0
+                _send_inputs([INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk, dwFlags=flags))])
+                pressed.append(vk)
+            if not self._aborted():
+                time.sleep(0.025)
+            return not self._aborted()
+        finally:
+            if pressed:
+                ups = [
+                    INPUT(
+                        type=INPUT_KEYBOARD,
+                        ki=KEYBDINPUT(
+                            wVk=vk,
+                            dwFlags=KEYEVENTF_KEYUP | (KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0),
+                        ),
+                    )
+                    for vk in reversed(pressed)
+                ]
+                _send_inputs(ups)

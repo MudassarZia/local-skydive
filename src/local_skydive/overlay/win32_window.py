@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ctypes
+from collections.abc import Sequence
 from ctypes import wintypes
+from dataclasses import dataclass
 
 from local_skydive.models import ScreenRegion
 
@@ -11,8 +13,20 @@ user32 = ctypes.windll.user32
 
 LONG_PTR = ctypes.c_ssize_t
 
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
 user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
 user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
+user32.GetMonitorInfoW.restype = wintypes.BOOL
 
 _get_window_long_ptr = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
 _set_window_long_ptr = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
@@ -55,6 +69,77 @@ def make_window_click_through(hwnd: int) -> bool:
         return False
 
 
+@dataclass(frozen=True)
+class ScreenMapping:
+    """Exact physical-Win32 to Qt-logical geometry pair for one monitor."""
+
+    physical: ScreenRegion
+    logical: ScreenRegion
+    dpr: float = 1.0
+
+
+def _union_regions(regions: Sequence[ScreenRegion]) -> ScreenRegion | None:
+    if not regions:
+        return None
+    left = min(r.left for r in regions)
+    top = min(r.top for r in regions)
+    right = max(r.right for r in regions)
+    bottom = max(r.bottom for r in regions)
+    return ScreenRegion(
+        left=int(left),
+        top=int(top),
+        width=max(1, int(right - left)),
+        height=max(1, int(bottom - top)),
+    )
+
+
+def get_qt_screen_mappings() -> list[ScreenMapping]:
+    """Build per-monitor physical-to-logical mappings from Qt QScreens + Win32 GetMonitorInfoW."""
+    mappings: list[ScreenMapping] = []
+    try:
+        from PySide6.QtGui import QGuiApplication
+
+        screens = QGuiApplication.screens()
+        for screen in screens:
+            geom = screen.geometry()
+            logical = ScreenRegion(
+                left=int(geom.left()),
+                top=int(geom.top()),
+                width=max(1, int(geom.width())),
+                height=max(1, int(geom.height())),
+            )
+            dpr = float(screen.devicePixelRatio() or 1.0)
+            physical: ScreenRegion | None = None
+            try:
+                ni = screen.nativeInterface()
+                hmon = ni.handle() if ni is not None and hasattr(ni, "handle") else None
+                if hmon:
+                    mi = MONITORINFO()
+                    mi.cbSize = ctypes.sizeof(MONITORINFO)
+                    if user32.GetMonitorInfoW(wintypes.HMONITOR(int(hmon)), ctypes.byref(mi)):
+                        rc = mi.rcMonitor
+                        physical = ScreenRegion(
+                            left=int(rc.left),
+                            top=int(rc.top),
+                            width=max(1, int(rc.right - rc.left)),
+                            height=max(1, int(rc.bottom - rc.top)),
+                        )
+            except Exception:
+                physical = None
+
+            if physical is None:
+                physical = ScreenRegion(
+                    left=logical.left,
+                    top=logical.top,
+                    width=max(1, int(round(logical.width * dpr))),
+                    height=max(1, int(round(logical.height * dpr))),
+                )
+            mappings.append(ScreenMapping(physical=physical, logical=logical, dpr=dpr))
+    except Exception:
+        return []
+    return mappings
+
+
 def get_qt_logical_desktop(fallback: ScreenRegion) -> ScreenRegion:
     """Return the Qt device-independent (logical) virtual desktop spanning all QScreens."""
     try:
@@ -77,13 +162,53 @@ def get_qt_logical_desktop(fallback: ScreenRegion) -> ScreenRegion:
         return fallback
 
 
+def _pick_screen_mapping(
+    px: float, py: float, screens: Sequence[ScreenMapping]
+) -> ScreenMapping:
+    # 1. Exact interior hit
+    for m in screens:
+        if m.physical.left <= px < m.physical.right and m.physical.top <= py < m.physical.bottom:
+            return m
+    # 2. Inclusive edge hit (e.g. bottom/right border pixel)
+    for m in screens:
+        if m.physical.left <= px <= m.physical.right and m.physical.top <= py <= m.physical.bottom:
+            return m
+    # 3. Nearest monitor by squared distance to its physical rectangle
+    def _dist_sq(m: ScreenMapping) -> float:
+        dx = max(m.physical.left - px, 0.0, px - m.physical.right)
+        dy = max(m.physical.top - py, 0.0, py - m.physical.bottom)
+        return dx * dx + dy * dy
+
+    return min(screens, key=_dist_sq)
+
+
 def physical_to_logical_point(
     px: float,
     py: float,
     physical_desktop: ScreenRegion,
     logical_desktop: ScreenRegion,
+    *,
+    screens: Sequence[ScreenMapping] | None = None,
 ) -> tuple[float, float]:
-    """Map physical Win32 desktop pixels into Qt device-independent logical desktop coordinates."""
+    """Map physical Win32 desktop pixels into Qt logical coordinates with per-screen mixed-DPI support."""
+    active_screens: Sequence[ScreenMapping] | None = screens
+    if active_screens is None:
+        live = get_qt_screen_mappings()
+        if (
+            live
+            and _union_regions([m.physical for m in live]) == physical_desktop
+            and _union_regions([m.logical for m in live]) == logical_desktop
+        ):
+            active_screens = live
+
+    if active_screens:
+        chosen = _pick_screen_mapping(px, py, active_screens)
+        sx = chosen.logical.width / max(1, chosen.physical.width)
+        sy = chosen.logical.height / max(1, chosen.physical.height)
+        lx = chosen.logical.left + (px - chosen.physical.left) * sx
+        ly = chosen.logical.top + (py - chosen.physical.top) * sy
+        return float(lx), float(ly)
+
     sx = logical_desktop.width / max(1, physical_desktop.width)
     sy = logical_desktop.height / max(1, physical_desktop.height)
     lx = logical_desktop.left + (px - physical_desktop.left) * sx

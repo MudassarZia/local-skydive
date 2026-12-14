@@ -105,6 +105,7 @@ def build_observation_user_message(
     step_index: int,
     recent_history: list[str],
     user_interjection: str | None = None,
+    session_memory: list[str] | None = None,
 ) -> dict[str, object]:
     """Build a compact multimodal user message with desktop state and optional UIA hints."""
     zoomed = capture_region != virtual_desktop
@@ -138,6 +139,12 @@ def build_observation_user_message(
                 hints.append(f"{el.get('name', '')}@({nx},{ny})")
         if hints:
             lines.append("Interactive UI elements (normalized 0..1000): " + " | ".join(hints))
+
+    if session_memory:
+        lines.append(
+            "Recent session memory (earlier in this conversation):\n"
+            + "\n".join(f"- {m}" for m in session_memory[-6:])
+        )
 
     if recent_history:
         lines.append("Recent steps:\n" + "\n".join(f"- {h}" for h in recent_history[-6:]))

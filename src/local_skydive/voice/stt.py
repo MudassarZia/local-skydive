@@ -98,7 +98,7 @@ class LocalVoiceListener:
         return True
 
     def stop(self) -> None:
-        """Stop capture immediately and clear all audio queues from RAM."""
+        """Stop capture immediately, join worker threads, and clear all audio queues from RAM."""
         self._running.clear()
         if self._stream is not None:
             try:
@@ -107,6 +107,16 @@ class LocalVoiceListener:
             except Exception:
                 pass
             self._stream = None
+        self._drain_queue(self._audio_queue)
+        self._drain_queue(self._utterance_queue)
+
+        cur = threading.current_thread()
+        for t in (self._vad_thread, self._stt_thread):
+            if t is not None and t.is_alive() and t is not cur:
+                t.join(timeout=2.0)
+        self._vad_thread = None
+        self._stt_thread = None
+
         self._drain_queue(self._audio_queue)
         self._drain_queue(self._utterance_queue)
 
@@ -120,7 +130,10 @@ class LocalVoiceListener:
 
     def _vad_loop(self) -> None:
         sr = self.config.sample_rate
+        frame_dur_s = 0.03
+        onset_frames = max(1, int(self.config.vad_onset_frames))
         speech_buf: list[np.ndarray] = []
+        onset_buf: list[np.ndarray] = []
         pre_roll: list[np.ndarray] = []
         in_speech = False
         silence_start: float | None = None
@@ -146,21 +159,30 @@ class LocalVoiceListener:
 
             if rms >= effective_thresh:
                 if not in_speech:
-                    in_speech = True
-                    speech_start_ts = now
-                    speech_buf = list(pre_roll)
-                    if self._on_speech_start:
-                        self._on_speech_start()
-                speech_buf.append(chunk)
-                silence_start = None
+                    onset_buf.append(chunk)
+                    if len(onset_buf) >= onset_frames:
+                        in_speech = True
+                        speech_start_ts = now - (len(onset_buf) - 1) * frame_dur_s
+                        speech_buf = list(pre_roll) + list(onset_buf)
+                        onset_buf.clear()
+                        silence_start = None
+                        if self._on_speech_start:
+                            self._on_speech_start()
+                else:
+                    speech_buf.append(chunk)
+                    silence_start = None
             else:
                 if not in_speech:
+                    if onset_buf:
+                        # Transient noise spike did not sustain across consecutive frames; preserve in pre_roll
+                        pre_roll.extend(onset_buf)
+                        onset_buf.clear()
                     # Do not adapt ambient noise floor upward during TTS playback
                     if not tts_active:
                         noise_floor = 0.96 * noise_floor + 0.04 * rms
                     pre_roll.append(chunk)
                     if len(pre_roll) > 8:  # ~240ms pre-roll
-                        pre_roll.pop(0)
+                        del pre_roll[:-8]
                 else:
                     speech_buf.append(chunk)
                     if silence_start is None:

@@ -56,6 +56,11 @@ def test_live_screen_stream_captures_scales_and_wipes_on_stop() -> None:
     assert restored_frame.region == vdesk
     assert restored_frame.image.size == (vdesk.width, vdesk.height)
 
+    # wait_for_settle must exit immediately when cancel_check flips True (e.g. human override)
+    t0 = time.monotonic()
+    stream.wait_for_settle(min_wait_s=0.8, max_wait_s=2.0, cancel_check=lambda: True)
+    assert (time.monotonic() - t0) < 0.35
+
     stream.stop()
     assert len(stream._frames) == 0
     assert stream._last_thumb is None

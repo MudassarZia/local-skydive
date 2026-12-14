@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -37,6 +38,18 @@ VK_CONTROL = 0x11
 VK_MENU = 0x12
 VK_ESCAPE = 0x1B
 VK_SPACE = 0x20
+VK_LCONTROL = 0xA2
+VK_RCONTROL = 0xA3
+VK_LMENU = 0xA4
+VK_RMENU = 0xA5
+
+BARE_INVOKE_MODIFIERS: frozenset[int] = frozenset(
+    {VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_MENU, VK_LMENU, VK_RMENU}
+)
+
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020
+GA_ROOT = 2
 
 LLMHF_INJECTED = 0x00000001
 LLMHF_LOWER_IL_INJECTED = 0x00000002
@@ -91,6 +104,17 @@ user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.GetCursorPos.restype = wintypes.BOOL
+user32.WindowFromPoint.argtypes = [wintypes.POINT]
+user32.WindowFromPoint.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_get_window_long_ptr = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+_get_window_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+_get_window_long_ptr.restype = LRESULT
 
 
 class InputMonitorLogic:
@@ -100,12 +124,18 @@ class InputMonitorLogic:
         self,
         mouse_threshold_px: int = 28,
         double_esc_window_ms: int = 450,
+        ignore_invoke_modifiers: bool = True,
     ) -> None:
         self.mouse_threshold_px = max(4, mouse_threshold_px)
         self.double_esc_window_s = max(0.1, double_esc_window_ms / 1000.0)
+        self._ignore_invoke_modifiers = ignore_invoke_modifiers
         self._watching_override: bool = False
         self._anchor_pos: tuple[int, int] | None = None
         self._last_esc_ts: float = -10.0
+
+    @property
+    def is_watching_override(self) -> bool:
+        return self._watching_override
 
     def arm_override_watch(self, current_pos: tuple[int, int] | None = None) -> None:
         self._watching_override = True
@@ -123,13 +153,14 @@ class InputMonitorLogic:
         is_injected: bool,
         is_button_down: bool = False,
         is_wheel: bool = False,
+        is_own_window: bool = False,
     ) -> str | None:
         """Return 'human_override' if physical user mouse activity crossed threshold, else None."""
         if not self._watching_override:
             return None
-        if is_injected:
-            # Track synthetic AI cursor moves so subsequent tiny 1px physical sensor jitter
-            # is measured against the cursor's current position, not the stale pre-glide anchor.
+        if is_injected or is_own_window:
+            # Track synthetic AI cursor moves and interactions on Local Skydive's own HUD so
+            # subsequent tiny physical jitter or leaving the HUD never false-triggers override.
             self._anchor_pos = (x, y)
             return None
         if is_button_down or is_wheel:
@@ -142,7 +173,14 @@ class InputMonitorLogic:
             return "human_override"
         return None
 
-    def process_key_event(self, vk_code: int, *, is_injected: bool, now: float) -> str | None:
+    def process_key_event(
+        self,
+        vk_code: int,
+        *,
+        is_injected: bool,
+        now: float,
+        is_own_window: bool = False,
+    ) -> str | None:
         """Return 'double_escape' or 'human_override' on physical key press, else None."""
         if is_injected:
             return None
@@ -151,10 +189,13 @@ class InputMonitorLogic:
                 self._last_esc_ts = -10.0
                 return "double_escape"
             self._last_esc_ts = now
-            return "human_override" if self._watching_override else None
-        if self._watching_override:
-            return "human_override"
-        return None
+            return "human_override" if (self._watching_override and not is_own_window) else None
+        if not self._watching_override or is_own_window:
+            return None
+        if self._ignore_invoke_modifiers and vk_code in BARE_INVOKE_MODIFIERS:
+            # Allow Ctrl+Alt+Space summon chord to complete without false takeover on Ctrl/Alt down.
+            return None
+        return "human_override"
 
 
 class GlobalInputMonitor:
@@ -167,13 +208,20 @@ class GlobalInputMonitor:
         on_invoke_hotkey: Callable[[], None] | None = None,
         mouse_threshold_px: int = 28,
         double_esc_window_ms: int = 450,
+        own_pid: int | None = None,
+        is_own_point: Callable[[int, int], bool] | None = None,
+        is_own_foreground: Callable[[], bool] | None = None,
     ) -> None:
         self._on_human_override = on_human_override
         self._on_double_escape = on_double_escape
         self._on_invoke_hotkey = on_invoke_hotkey
+        self._own_pid = os.getpid() if own_pid is None else own_pid
+        self._is_own_point = is_own_point or self._default_is_own_point
+        self._is_own_foreground = is_own_foreground or self._default_is_own_foreground
         self.logic = InputMonitorLogic(
             mouse_threshold_px=mouse_threshold_px,
             double_esc_window_ms=double_esc_window_ms,
+            ignore_invoke_modifiers=on_invoke_hotkey is not None,
         )
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -183,6 +231,38 @@ class GlobalInputMonitor:
         # Keep ctypes callback references alive to avoid GC crashes
         self._mouse_cb: HOOKPROC | None = None
         self._kbd_cb: HOOKPROC | None = None
+
+    def _default_is_own_point(self, x: int, y: int) -> bool:
+        """Fast check whether screen point (x, y) targets an interactive Local Skydive window."""
+        if self._own_pid <= 0:
+            return False
+        try:
+            hwnd = user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+            if not hwnd:
+                return False
+            exstyle = int(_get_window_long_ptr(hwnd, GWL_EXSTYLE))
+            if exstyle & WS_EX_TRANSPARENT:
+                return False
+            root = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(root, ctypes.byref(pid))
+            return int(pid.value) == self._own_pid
+        except Exception:
+            return False
+
+    def _default_is_own_foreground(self) -> bool:
+        """Fast check whether the active Windows foreground window belongs to Local Skydive."""
+        if self._own_pid <= 0:
+            return False
+        try:
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return False
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            return int(pid.value) == self._own_pid
+        except Exception:
+            return False
 
     def arm_ai_acting(self) -> None:
         """Start watching for physical human takeover while AI is acting."""
@@ -228,13 +308,17 @@ class GlobalInputMonitor:
                 is_btn = w_param in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN)
                 is_wheel = w_param in (WM_MOUSEWHEEL, WM_MOUSEHWHEEL)
                 if w_param == WM_MOUSEMOVE or is_btn or is_wheel:
+                    px, py = int(info.pt.x), int(info.pt.y)
+                    watching = self.logic.is_watching_override
+                    is_own = (not injected and watching and self._is_own_point(px, py))
                     with self._lock:
                         event = self.logic.process_mouse_event(
-                            int(info.pt.x),
-                            int(info.pt.y),
+                            px,
+                            py,
                             is_injected=injected,
                             is_button_down=is_btn,
                             is_wheel=is_wheel,
+                            is_own_window=is_own,
                         )
                     if event == "human_override":
                         self.disarm_ai_acting()
@@ -255,11 +339,14 @@ class GlobalInputMonitor:
                 ):
                     self._dispatch_async(self._on_invoke_hotkey)
                     return int(user32.CallNextHookEx(None, n_code, w_param, l_param))
+                watching = self.logic.is_watching_override
+                is_own = (not injected and watching and self._is_own_foreground())
                 with self._lock:
                     event = self.logic.process_key_event(
                         vk,
                         is_injected=injected,
                         now=time.monotonic(),
+                        is_own_window=is_own,
                     )
                 if event == "double_escape":
                     self.disarm_ai_acting()

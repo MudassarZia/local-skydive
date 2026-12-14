@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Sequence
 
 from local_skydive.config import SafetyConfig
 from local_skydive.models import (
@@ -122,11 +123,13 @@ class SafetyGuard:
         window: WindowContext,
         target_element_name: str = "",
         target_window: WindowContext | None = None,
+        extra_windows: Sequence[WindowContext] | None = None,
     ) -> SafetyDecision:
         """Inspect a planned action against hard blocks and confirmation triggers.
 
-        When `target_window` (window directly under a pointer action's coordinates) is provided,
-        BOTH foreground and target windows are evaluated and the strictest verdict wins (BLOCK > CONFIRM > ALLOW).
+        When `target_window` (window under start coordinates) and/or `extra_windows`
+        (e.g. drop destination window for DRAG) are provided, ALL windows are evaluated
+        and the strictest verdict wins (BLOCK > CONFIRM > ALLOW).
         """
         if not self.config.enabled:
             return SafetyDecision(verdict=SafetyVerdict.ALLOW, reason="Safety guard disabled")
@@ -134,11 +137,18 @@ class SafetyGuard:
         if action.type in PASSIVE_ACTION_TYPES:
             return SafetyDecision(verdict=SafetyVerdict.ALLOW, reason="Passive non-mutating action")
 
-        windows_to_check = [window]
-        if target_window is not None and (
-            target_window.hwnd != window.hwnd or target_window.pid != window.pid
-        ):
-            windows_to_check.append(target_window)
+        windows_to_check: list[WindowContext] = [window]
+        seen_keys = {(window.hwnd, window.pid, window.process_name.lower())}
+        candidates: list[WindowContext] = []
+        if target_window is not None:
+            candidates.append(target_window)
+        if extra_windows:
+            candidates.extend(extra_windows)
+        for cand in candidates:
+            key = (cand.hwnd, cand.pid, cand.process_name.lower())
+            if key not in seen_keys:
+                seen_keys.add(key)
+                windows_to_check.append(cand)
 
         confirm_decision: SafetyDecision | None = None
         for win in windows_to_check:
@@ -210,8 +220,10 @@ class SafetyGuard:
         # 5. Interactive confirmation gates for high-stakes operations
         if self.config.confirm_high_stakes:
             # Explicit Shift+Delete or Delete hotkey
-            keys_lower = {k.lower() for k in action.keys}
-            if action.type == ActionType.HOTKEY and ("delete" in keys_lower or "del" in keys_lower):
+            keys_lower = {k.strip().lower().replace("-", "_") for k in action.keys}
+            if action.type == ActionType.HOTKEY and bool(
+                keys_lower & {"delete", "del", "forward_delete"}
+            ):
                 return SafetyDecision(
                     verdict=SafetyVerdict.CONFIRM,
                     rule_id="confirm_delete_hotkey",
@@ -224,7 +236,10 @@ class SafetyGuard:
                 proc in COMMUNICATION_PROCESSES
                 and (
                     (action.type == ActionType.TYPE_TEXT and (action.press_enter or "\n" in action.text))
-                    or (action.type == ActionType.HOTKEY and ("enter" in keys_lower or "return" in keys_lower))
+                    or (
+                        action.type == ActionType.HOTKEY
+                        and bool(keys_lower & {"enter", "return", "ret", "cr"})
+                    )
                 )
             ):
                 return SafetyDecision(
@@ -245,7 +260,12 @@ class SafetyGuard:
 
             # Pattern checks on target description / UIA element / text
             desc_only = " ".join(p for p in (action.target_description, target_element_name) if p)
-            if action.type in {ActionType.CLICK, ActionType.DOUBLE_CLICK, ActionType.HOTKEY}:
+            if action.type in {
+                ActionType.CLICK,
+                ActionType.DOUBLE_CLICK,
+                ActionType.HOTKEY,
+                ActionType.DRAG,
+            }:
                 for rule_id, label, patterns in (
                     ("confirm_delete_target", "Delete / remove item", DELETE_CONFIRM_PATTERNS),
                     ("confirm_financial_target", "Financial / checkout action", FINANCIAL_CONFIRM_PATTERNS),

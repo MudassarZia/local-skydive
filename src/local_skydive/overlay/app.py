@@ -20,7 +20,7 @@ from local_skydive.models import AnnotationSpec, InteractionMode, SessionState
 from local_skydive.overlay.canvas import SkydiveOverlayCanvas
 from local_skydive.overlay.confirm_dialog import ConfirmationCard
 from local_skydive.overlay.hud import SkydiveHudPill
-from local_skydive.overlay.win32_window import get_qt_logical_desktop
+from local_skydive.overlay.win32_window import get_qt_logical_desktop, get_qt_screen_mappings
 from local_skydive.safety.input_monitor import GlobalInputMonitor
 from local_skydive.vision.capture import ScreenStream
 from local_skydive.vision.coordinates import CoordinateMapper
@@ -69,6 +69,7 @@ class LocalSkydiveApp:
 
         self.screen = ScreenStream(config.vision)
         self._logical_desktop = get_qt_logical_desktop(self.screen.virtual_desktop)
+        self._screen_mappings = get_qt_screen_mappings()
         self.server = LocalServerManager(config)
         self.vlm = VLMClient(config)
         self.speaker = LocalVoiceSpeaker(config.voice)
@@ -78,11 +79,13 @@ class LocalSkydiveApp:
             self.screen.virtual_desktop,
             config.theme,
             logical_desktop=self._logical_desktop,
+            screen_mappings=self._screen_mappings,
         )
         self.confirm_card = ConfirmationCard(
             self.screen.virtual_desktop,
             config.theme,
             logical_desktop=self._logical_desktop,
+            screen_mappings=self._screen_mappings,
         )
         self.hud = SkydiveHudPill(
             config,
@@ -147,6 +150,7 @@ class LocalSkydiveApp:
 
         self.confirm_card.decided.connect(self.orchestrator.resolve_confirmation)
         self.hud.command_submitted.connect(lambda txt: self.orchestrator.submit_user_input(txt, source="text"))
+        self.hud.resume_clicked.connect(lambda: self.orchestrator.resume_paused_task(source="hud"))
         self.hud.stop_clicked.connect(lambda: self._on_double_escape())
         self.hud.mic_toggled.connect(self._handle_mic_toggle)
         self.hud.mode_changed.connect(self._handle_mode_changed)
@@ -155,7 +159,7 @@ class LocalSkydiveApp:
         self.hud.theme_changed.connect(self._handle_theme_changed)
         self.hud.safety_option_changed.connect(self._handle_safety_toggle)
         self.hud.custom_instructions_changed.connect(self._handle_custom_instructions_changed)
-        self.hud.clear_overlay_clicked.connect(self.canvas.clear_annotations)
+        self.hud.clear_overlay_clicked.connect(self._handle_clear_session)
         self.hud.quit_clicked.connect(self.shutdown)
 
     def _on_speech(self, text: str) -> None:
@@ -236,11 +240,19 @@ class LocalSkydiveApp:
 
         threading.Thread(target=_poll, name="skydive-vram-poll", daemon=True).start()
 
+    def _handle_clear_session(self) -> None:
+        self.canvas.clear_annotations()
+        self.orchestrator.clear_session_memory()
+
     def _handle_mic_toggle(self, enabled: bool) -> None:
         if enabled:
             if not self.voice_listener.is_running:
                 self.config.voice.enabled = True
-                self.voice_listener.start()
+                if not self.voice_listener.start():
+                    self.config.voice.enabled = False
+                    self.voice_listener.set_muted(True)
+                    self.hud.set_mic_active(False)
+                    return
             self.voice_listener.set_muted(False)
         else:
             self.voice_listener.set_muted(True)
@@ -317,8 +329,9 @@ class LocalSkydiveApp:
         self._vram_timer.start()
         self._refresh_vram_badge()
 
-        if self.config.voice.enabled:
-            self.voice_listener.start()
+        if self.config.voice.enabled and not self.voice_listener.start():
+            self.config.voice.enabled = False
+            self.hud.set_mic_active(False)
 
         if self._launch_server:
             threading.Thread(

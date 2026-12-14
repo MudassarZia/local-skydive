@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import QWidget
 from local_skydive.config import ThemeConfig
 from local_skydive.models import AnnotationKind, AnnotationSpec, ScreenRegion
 from local_skydive.overlay.win32_window import (
+    ScreenMapping,
     exclude_window_from_capture,
     make_window_click_through,
     physical_to_logical_point,
@@ -46,6 +48,7 @@ class SkydiveOverlayCanvas(QWidget):
         desktop_region: ScreenRegion,
         theme: ThemeConfig,
         logical_desktop: ScreenRegion | None = None,
+        screen_mappings: Sequence[ScreenMapping] | None = None,
     ) -> None:
         super().__init__(
             None,
@@ -61,6 +64,7 @@ class SkydiveOverlayCanvas(QWidget):
 
         self._desktop = desktop_region
         self._logical_desktop = logical_desktop or desktop_region
+        self._screen_mappings = list(screen_mappings) if screen_mappings is not None else None
         self._theme = theme
         self._annotations: list[_ActiveAnnotation] = []
         self._ghost_trail: list[tuple[float, float, float]] = []  # (lx, ly, timestamp)
@@ -102,7 +106,13 @@ class SkydiveOverlayCanvas(QWidget):
         self.update()
 
     def _screen_to_canvas(self, sx: int, sy: int) -> tuple[float, float]:
-        lx, ly = physical_to_logical_point(sx, sy, self._desktop, self._logical_desktop)
+        lx, ly = physical_to_logical_point(
+            sx,
+            sy,
+            self._desktop,
+            self._logical_desktop,
+            screens=self._screen_mappings,
+        )
         return lx - self._logical_desktop.left, ly - self._logical_desktop.top
 
     def update_ghost_cursor(self, screen_x: int, screen_y: int) -> None:

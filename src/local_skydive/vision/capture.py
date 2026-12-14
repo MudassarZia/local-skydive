@@ -15,6 +15,7 @@ import io
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import mss
@@ -221,6 +222,7 @@ class ScreenStream:
         min_wait_s: float = 0.12,
         max_wait_s: float | None = None,
         diff_threshold: float | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> CapturedFrame:
         """Wait until the screen stops visibly animating/changing after an action, then return fresh frame."""
         max_wait = self.config.settle_wait_max_s if max_wait_s is None else max_wait_s
@@ -228,13 +230,17 @@ class ScreenStream:
 
         start_t = time.monotonic()
         if min_wait_s > 0:
-            time.sleep(min_wait_s)
+            end_min = start_t + min_wait_s
+            while time.monotonic() < end_min:
+                if self._stop_event.is_set() or (cancel_check and cancel_check()):
+                    return self.latest_frame()
+                time.sleep(min(0.02, max(0.0, end_min - time.monotonic())))
 
         stable_count = 0
         last_seen_ts = 0.0
         while (time.monotonic() - start_t) < max_wait:
-            if self._stop_event.is_set():
-                break
+            if self._stop_event.is_set() or (cancel_check and cancel_check()):
+                return self.latest_frame()
             frame = self.latest_frame(max_age_s=0.15)
             if frame.timestamp != last_seen_ts:
                 last_seen_ts = frame.timestamp
@@ -244,7 +250,7 @@ class ScreenStream:
                         return frame
                 else:
                     stable_count = 0
-            time.sleep(0.05)
+            time.sleep(0.04)
         return self.capture_once()
 
     def _run_loop(self) -> None:
