@@ -1,0 +1,45 @@
+"""Live Windows screen capture, perceptual frame diffing, scaling, and RAM-wipe privacy tests."""
+
+from __future__ import annotations
+
+import time
+
+from PIL import Image
+
+from local_skydive.config import VisionConfig
+from local_skydive.vision.capture import ScreenStream, compute_thumbnail, frame_diff_score
+
+
+def test_frame_diff_score_accuracy() -> None:
+    black = Image.new("RGB", (320, 180), color=(0, 0, 0))
+    white = Image.new("RGB", (320, 180), color=(255, 255, 255))
+    t_black = compute_thumbnail(black)
+    t_white = compute_thumbnail(white)
+
+    assert frame_diff_score(None, t_black) == 1.0
+    assert frame_diff_score(t_black, t_black) == 0.0
+    assert frame_diff_score(t_black, t_white) > 0.99
+
+
+def test_live_screen_stream_captures_scales_and_wipes_on_stop() -> None:
+    stream = ScreenStream(VisionConfig(target_fps=10.0, ring_buffer_size=4), prefer_dxgi=False)
+    vdesk = stream.virtual_desktop
+    assert vdesk.width > 0 and vdesk.height > 0
+
+    frame = stream.capture_once()
+    assert frame.image.mode == "RGB"
+    assert frame.image.size == (vdesk.width, vdesk.height)
+
+    data_url, scaled = frame.encode_jpeg_base64(max_width=1920, max_height=1080, quality=80)
+    assert data_url.startswith("data:image/jpeg;base64,")
+    assert scaled[0] <= 1920 and scaled[1] <= 1080
+    assert scaled[0] % 2 == 0 and scaled[1] % 2 == 0
+
+    # Background capture ring buffer populates & wipes completely on stop()
+    stream.start()
+    time.sleep(0.25)
+    latest = stream.latest_frame(max_age_s=1.0)
+    assert latest.image.size == (vdesk.width, vdesk.height)
+    stream.stop()
+    assert len(stream._frames) == 0
+    assert stream._last_thumb is None

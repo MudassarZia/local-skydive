@@ -1,0 +1,64 @@
+"""Unit tests for resilient Qwen4 / Qwen3.5 VLM output parser."""
+
+from __future__ import annotations
+
+from local_skydive.agent.parser import parse_agent_turn
+from local_skydive.models import ActionType, AnnotationKind
+
+
+def test_parses_thinking_blocks_and_fenced_json() -> None:
+    raw = """<think>
+The search icon is in the top bar around (300, 40). Let's click and type.
+</think>
+```json
+{
+  "thought": "Clicking Chrome address bar and searching.",
+  "speech": "Opening GitHub now.",
+  "annotations": [
+    {"kind": "circle", "x": 300, "y": 40, "text": "Address Bar"}
+  ],
+  "actions": [
+    {"type": "left_click", "coordinate": [300, 40], "target_description": "Address Bar"},
+    {"type": "type", "text": "https://github.com", "press_enter": true}
+  ],
+  "status": "continue"
+}
+```"""
+    turn = parse_agent_turn(raw)
+    assert turn.speech == "Opening GitHub now."
+    assert len(turn.annotations) == 1
+    assert turn.annotations[0].kind == AnnotationKind.CIRCLE
+    assert len(turn.actions) == 2
+    assert turn.actions[0].type == ActionType.CLICK
+    assert (turn.actions[0].x, turn.actions[0].y) == (300.0, 40.0)
+    assert turn.actions[1].type == ActionType.TYPE_TEXT
+    assert turn.actions[1].press_enter is True
+    assert turn.status == "continue"
+
+
+def test_handles_hotkey_shorthand_clamping_and_aliases() -> None:
+    raw = """Here is the plan:
+    {
+      "annotations": {"kind": "arrow", "bbox": [-10, 20, 1200, 500], "text": "Look here"},
+      "action": {"type": "key_combo", "key": "ctrl+shift+p", "risk_hint": "medium"},
+      "status": "done"
+    }"""
+    turn = parse_agent_turn(raw)
+    assert len(turn.annotations) == 1
+    assert turn.annotations[0].x == 0.0
+    assert turn.annotations[0].x2 == 1000.0
+    assert len(turn.actions) == 1
+    assert turn.actions[0].type == ActionType.HOTKEY
+    assert turn.actions[0].keys == ["ctrl", "shift", "p"]
+    assert turn.status == "done"
+
+
+def test_malformed_or_empty_output_falls_back_gracefully() -> None:
+    turn = parse_agent_turn("Sorry, I cannot see the button right now.")
+    assert turn.status == "needs_user"
+    assert turn.actions == []
+    assert "cannot see" in turn.speech
+
+    empty = parse_agent_turn("")
+    assert empty.status == "needs_user"
+    assert empty.actions == []
