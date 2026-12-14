@@ -1,0 +1,35 @@
+# Runtime binaries and local LLM weights (multi-GB)
+.runtime/
+models/
+*.gguf
+*.gguf_file
+*.onnx
+*.bin
+*.safetensors
+
+# Python environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Logs & temporary debug captures
+logs/
+*.log
+debug_captures/
+
+# User local overrides / secrets
+.env
+local_config.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
