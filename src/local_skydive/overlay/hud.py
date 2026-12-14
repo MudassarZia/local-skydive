@@ -1,0 +1,398 @@
+"""Floating minimal Skydive command HUD pill (voice+text bar, mode/model/speed/theme, STOP)."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtGui import QMouseEvent
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QSlider,
+    QVBoxLayout,
+    QWidget,
+)
+
+from local_skydive.config import PRESET_THEMES, AppConfig, ThemeConfig
+from local_skydive.models import InteractionMode, ScreenRegion, SessionState
+from local_skydive.overlay.win32_window import exclude_window_from_capture
+
+
+class SkydiveHudPill(QWidget):
+    """Draggable, always-on-top, capture-excluded command dock matching OpenAI Skydive UX."""
+
+    command_submitted = Signal(str)
+    stop_clicked = Signal()
+    mic_toggled = Signal(bool)
+    mode_changed = Signal(str)
+    profile_changed = Signal(str)
+    pointer_speed_changed = Signal(float)
+    theme_changed = Signal(str)
+    safety_option_changed = Signal(str, bool)
+    clear_overlay_clicked = Signal()
+    quit_clicked = Signal()
+
+    def __init__(self, config: AppConfig, desktop: ScreenRegion) -> None:
+        super().__init__(
+            None,
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool,
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._config = config
+        self._desktop = desktop
+        self._drag_pos: QPoint | None = None
+        self._excluded = False
+        self._mic_active = config.voice.enabled
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        self._shell = QWidget(self)
+        self._shell.setObjectName("hudShell")
+        shell_layout = QVBoxLayout(self._shell)
+        shell_layout.setContentsMargins(14, 10, 14, 10)
+        shell_layout.setSpacing(8)
+
+        # --- Top Status Strip ---
+        top_row = QHBoxLayout()
+        top_row.setSpacing(10)
+
+        self._status_dot = QLabel("●")
+        self._status_dot.setObjectName("statusDot")
+        top_row.addWidget(self._status_dot)
+
+        self._status_label = QLabel("Local Skydive • Ready (Esc×2 to abort)")
+        self._status_label.setObjectName("statusLabel")
+        top_row.addWidget(self._status_label, 1)
+
+        self._metrics_label = QLabel("")
+        self._metrics_label.setObjectName("metricsLabel")
+        top_row.addWidget(self._metrics_label)
+
+        self._settings_btn = QPushButton("Settings")
+        self._settings_btn.setObjectName("ghostBtn")
+        self._settings_btn.setCheckable(True)
+        self._settings_btn.toggled.connect(self._toggle_drawer)
+        top_row.addWidget(self._settings_btn)
+
+        self._quit_btn = QPushButton("✕")
+        self._quit_btn.setObjectName("ghostBtn")
+        self._quit_btn.setFixedWidth(28)
+        self._quit_btn.setToolTip("Exit Local Skydive")
+        self._quit_btn.clicked.connect(self.quit_clicked.emit)
+        top_row.addWidget(self._quit_btn)
+
+        shell_layout.addLayout(top_row)
+
+        # --- Primary Command Row (Mic + Text Input + Mode + Model + STOP) ---
+        cmd_row = QHBoxLayout()
+        cmd_row.setSpacing(8)
+
+        self._mic_btn = QPushButton("Mic ON" if self._mic_active else "Mic OFF")
+        self._mic_btn.setObjectName("micBtn")
+        self._mic_btn.setCheckable(True)
+        self._mic_btn.setChecked(self._mic_active)
+        self._mic_btn.toggled.connect(self._handle_mic_toggle)
+        cmd_row.addWidget(self._mic_btn)
+
+        self._level_bar = QProgressBar()
+        self._level_bar.setRange(0, 100)
+        self._level_bar.setValue(0)
+        self._level_bar.setTextVisible(False)
+        self._level_bar.setFixedSize(46, 10)
+        self._level_bar.setObjectName("levelBar")
+        cmd_row.addWidget(self._level_bar)
+
+        self._input = QLineEdit()
+        self._input.setObjectName("commandInput")
+        self._input.setPlaceholderText("Speak or type any desktop task... (type while acting to redirect)")
+        self._input.setMinimumWidth(420)
+        self._input.returnPressed.connect(self._submit_text)
+        cmd_row.addWidget(self._input, 1)
+
+        self._send_btn = QPushButton("Go")
+        self._send_btn.setObjectName("accentBtn")
+        self._send_btn.clicked.connect(self._submit_text)
+        cmd_row.addWidget(self._send_btn)
+
+        self._mode_combo = QComboBox()
+        self._mode_combo.setObjectName("pillCombo")
+        self._mode_combo.addItem("Act", InteractionMode.ACT.value)
+        self._mode_combo.addItem("Guide Only", InteractionMode.GUIDE.value)
+        self._mode_combo.currentIndexChanged.connect(
+            lambda _: self.mode_changed.emit(str(self._mode_combo.currentData()))
+        )
+        cmd_row.addWidget(self._mode_combo)
+
+        self._profile_combo = QComboBox()
+        self._profile_combo.setObjectName("pillCombo")
+        for pid, prof in config.profiles.items():
+            self._profile_combo.addItem(prof.display_name, pid)
+        idx = self._profile_combo.findData(config.active_profile)
+        if idx >= 0:
+            self._profile_combo.setCurrentIndex(idx)
+        self._profile_combo.currentIndexChanged.connect(
+            lambda _: self.profile_changed.emit(str(self._profile_combo.currentData()))
+        )
+        cmd_row.addWidget(self._profile_combo)
+
+        self._stop_btn = QPushButton("STOP")
+        self._stop_btn.setObjectName("stopBtn")
+        self._stop_btn.clicked.connect(self.stop_clicked.emit)
+        cmd_row.addWidget(self._stop_btn)
+
+        shell_layout.addLayout(cmd_row)
+
+        # --- Collapsible Settings & Activity Drawer (Skydive customization) ---
+        self._drawer = QWidget()
+        self._drawer.setVisible(False)
+        drawer_layout = QVBoxLayout(self._drawer)
+        drawer_layout.setContentsMargins(0, 6, 0, 0)
+        drawer_layout.setSpacing(8)
+
+        opts_row = QHBoxLayout()
+        opts_row.setSpacing(14)
+
+        opts_row.addWidget(QLabel("Pointer Speed:"))
+        self._speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self._speed_slider.setRange(5, 30)  # 0.5x to 3.0x
+        self._speed_slider.setValue(int(round(config.control.pointer_speed * 10)))
+        self._speed_slider.setFixedWidth(110)
+        self._speed_val_label = QLabel(f"{config.control.pointer_speed:.1f}x")
+        self._speed_slider.valueChanged.connect(self._on_speed_changed)
+        opts_row.addWidget(self._speed_slider)
+        opts_row.addWidget(self._speed_val_label)
+
+        opts_row.addWidget(QLabel("Theme:"))
+        self._theme_combo = QComboBox()
+        self._theme_combo.setObjectName("pillCombo")
+        for tname in PRESET_THEMES:
+            self._theme_combo.addItem(tname, tname)
+        t_idx = self._theme_combo.findData(config.theme.name)
+        if t_idx >= 0:
+            self._theme_combo.setCurrentIndex(t_idx)
+        self._theme_combo.currentIndexChanged.connect(
+            lambda _: self.theme_changed.emit(str(self._theme_combo.currentData()))
+        )
+        opts_row.addWidget(self._theme_combo)
+
+        self._chk_confirm = QCheckBox("Confirm High-Stakes")
+        self._chk_confirm.setChecked(config.safety.confirm_high_stakes)
+        self._chk_confirm.toggled.connect(lambda v: self.safety_option_changed.emit("confirm_high_stakes", v))
+        opts_row.addWidget(self._chk_confirm)
+
+        self._chk_terminals = QCheckBox("Block Terminals")
+        self._chk_terminals.setChecked(config.safety.block_terminals)
+        self._chk_terminals.toggled.connect(lambda v: self.safety_option_changed.emit("block_terminals", v))
+        opts_row.addWidget(self._chk_terminals)
+
+        self._chk_tts = QCheckBox("Voice TTS")
+        self._chk_tts.setChecked(config.voice.tts_enabled)
+        self._chk_tts.toggled.connect(lambda v: self.safety_option_changed.emit("tts_enabled", v))
+        opts_row.addWidget(self._chk_tts)
+
+        clear_btn = QPushButton("Clear Overlay")
+        clear_btn.setObjectName("ghostBtn")
+        clear_btn.clicked.connect(self.clear_overlay_clicked.emit)
+        opts_row.addWidget(clear_btn)
+        opts_row.addStretch(1)
+
+        drawer_layout.addLayout(opts_row)
+
+        self._log_view = QPlainTextEdit()
+        self._log_view.setReadOnly(True)
+        self._log_view.setMaximumBlockCount(120)
+        self._log_view.setFixedHeight(110)
+        self._log_view.setObjectName("logView")
+        drawer_layout.addWidget(self._log_view)
+
+        shell_layout.addWidget(self._drawer)
+        outer.addWidget(self._shell)
+
+        self.apply_theme(config.theme)
+        self.adjustSize()
+        self._reposition_bottom_center()
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        if not self._excluded:
+            exclude_window_from_capture(int(self.winId()))
+            self._excluded = True
+
+    def _reposition_bottom_center(self) -> None:
+        self.adjustSize()
+        x = self._desktop.left + (self._desktop.width - self.width()) // 2
+        y = self._desktop.bottom - self.height() - 62
+        self.move(max(self._desktop.left + 12, x), max(self._desktop.top + 12, y))
+
+    def apply_theme(self, theme: ThemeConfig) -> None:
+        self.setStyleSheet(
+            f"""
+            QWidget#hudShell {{
+                background-color: {theme.hud_bg};
+                border: 1.5px solid {theme.hud_border};
+                border-radius: 16px;
+            }}
+            QLabel {{
+                color: {theme.hud_text};
+                font-family: 'Segoe UI';
+                font-size: 12px;
+            }}
+            QLabel#statusDot {{
+                color: {theme.success};
+                font-size: 14px;
+            }}
+            QLabel#statusLabel {{
+                font-weight: 600;
+            }}
+            QLabel#metricsLabel {{
+                color: #94A3B8;
+                font-size: 11px;
+            }}
+            QLineEdit#commandInput {{
+                background-color: rgba(255, 255, 255, 0.06);
+                color: {theme.hud_text};
+                border: 1px solid {theme.hud_border};
+                border-radius: 10px;
+                padding: 7px 12px;
+                font-size: 13px;
+            }}
+            QLineEdit#commandInput:focus {{
+                border: 1.5px solid {theme.accent};
+            }}
+            QComboBox#pillCombo {{
+                background-color: rgba(255, 255, 255, 0.06);
+                color: {theme.hud_text};
+                border: 1px solid {theme.hud_border};
+                border-radius: 8px;
+                padding: 6px 10px;
+                font-size: 12px;
+            }}
+            QPushButton#accentBtn {{
+                background-color: {theme.accent};
+                color: #08121E;
+                border: none;
+                border-radius: 9px;
+                padding: 7px 14px;
+                font-weight: 700;
+            }}
+            QPushButton#stopBtn {{
+                background-color: {theme.danger};
+                color: #FFFFFF;
+                border: none;
+                border-radius: 9px;
+                padding: 7px 14px;
+                font-weight: 700;
+            }}
+            QPushButton#micBtn {{
+                background-color: rgba(255, 255, 255, 0.08);
+                color: {theme.hud_text};
+                border: 1px solid {theme.hud_border};
+                border-radius: 9px;
+                padding: 7px 11px;
+                font-weight: 600;
+            }}
+            QPushButton#micBtn:checked {{
+                background-color: {theme.accent};
+                color: #08121E;
+                border-color: {theme.accent};
+            }}
+            QPushButton#ghostBtn {{
+                background-color: transparent;
+                color: #94A3B8;
+                border: 1px solid {theme.hud_border};
+                border-radius: 7px;
+                padding: 4px 8px;
+                font-size: 11px;
+            }}
+            QCheckBox {{
+                color: {theme.hud_text};
+                font-size: 11px;
+            }}
+            QProgressBar#levelBar {{
+                background-color: rgba(255, 255, 255, 0.08);
+                border: none;
+                border-radius: 5px;
+            }}
+            QProgressBar#levelBar::chunk {{
+                background-color: {theme.accent};
+                border-radius: 5px;
+            }}
+            QPlainTextEdit#logView {{
+                background-color: rgba(0, 0, 0, 0.25);
+                color: #CBD5E1;
+                border: 1px solid {theme.hud_border};
+                border-radius: 8px;
+                font-family: 'Cascadia Mono', 'Consolas', monospace;
+                font-size: 11px;
+            }}
+            """
+        )
+
+    def set_state(self, state: SessionState, detail: str) -> None:
+        dot_colors = {
+            SessionState.IDLE: "#22C55E",
+            SessionState.STARTING_MODEL: "#F59E0B",
+            SessionState.LISTENING: "#38BDF8",
+            SessionState.SEEING: "#38BDF8",
+            SessionState.THINKING: "#A78BFA",
+            SessionState.ACTING: "#F97316",
+            SessionState.WAITING_CONFIRMATION: "#F59E0B",
+            SessionState.PAUSED_USER_OVERRIDE: "#EAB308",
+            SessionState.ERROR: "#EF4444",
+        }
+        col = dot_colors.get(state, "#38BDF8")
+        self._status_dot.setStyleSheet(f"color: {col}; font-size: 14px;")
+        self._status_label.setText(f"{state.value.replace('_', ' ').title()} • {detail}" if detail else state.value)
+
+    def set_metrics_text(self, text: str) -> None:
+        self._metrics_label.setText(text)
+
+    def set_audio_level(self, level_0_to_1: float) -> None:
+        self._level_bar.setValue(int(max(0.0, min(1.0, level_0_to_1)) * 100))
+
+    def append_log(self, msg: str) -> None:
+        self._log_view.appendPlainText(msg)
+
+    def _submit_text(self) -> None:
+        text = self._input.text().strip()
+        if not text:
+            return
+        self._input.clear()
+        self.command_submitted.emit(text)
+
+    def _handle_mic_toggle(self, checked: bool) -> None:
+        self._mic_active = checked
+        self._mic_btn.setText("Mic ON" if checked else "Mic OFF")
+        self.mic_toggled.emit(checked)
+
+    def _on_speed_changed(self, raw_val: int) -> None:
+        speed = raw_val / 10.0
+        self._speed_val_label.setText(f"{speed:.1f}x")
+        self.pointer_speed_changed.emit(speed)
+
+    def _toggle_drawer(self, expanded: bool) -> None:
+        self._drawer.setVisible(expanded)
+        self.adjustSize()
+
+    # Smooth dragging on the HUD pill background
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        if self._drag_pos is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)
