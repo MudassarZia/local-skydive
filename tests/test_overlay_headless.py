@@ -433,3 +433,44 @@ def test_canvas_renders_precise_and_general_annotations_with_5k2k_and_dpi_scalin
         canvas_4k.close()
         app.processEvents()
 
+    # 3. Mixed-DPI monitor seam: precise circle near right border of 150% Monitor 1 must keep
+    # Monitor 1's 1.5x scale (60px -> 40 logical px), never bleeding onto 100% Monitor 2!
+    m1 = ScreenMapping(
+        physical=ScreenRegion(left=0, top=0, width=3840, height=2160),
+        logical=ScreenRegion(left=0, top=0, width=2560, height=1440),
+        dpr=1.5,
+    )
+    m2 = ScreenMapping(
+        physical=ScreenRegion(left=3840, top=0, width=1920, height=1080),
+        logical=ScreenRegion(left=2560, top=0, width=1920, height=1080),
+        dpr=1.0,
+    )
+    phys_dual = ScreenRegion(left=0, top=0, width=5760, height=2160)
+    logi_dual = ScreenRegion(left=0, top=0, width=4480, height=1440)
+    mapper_dual = CoordinateMapper.full_screen(5760, 2160)
+    canvas_dual = SkydiveOverlayCanvas(
+        phys_dual,
+        PRESET_THEMES["Midnight Cyan"],
+        logical_desktop=logi_dual,
+        screen_mappings=[m1, m2],
+    )
+    try:
+        nx, ny = mapper_dual.screen_to_norm(3815, 500)  # 25px inside Monitor 1's right seam
+        canvas_dual.add_annotations(
+            [
+                AnnotationSpec(kind=AnnotationKind.CIRCLE, x=nx, y=ny, radius=60, text="Edge Button", precise=True),
+                AnnotationSpec(kind=AnnotationKind.SPOTLIGHT, x=nx, y=ny, radius=60, text="Focus", precise=True),
+                AnnotationSpec(kind=AnnotationKind.BOX, x=100, y=5, x2=220, y2=25, text="Top Tab", precise=True),
+                AnnotationSpec(kind=AnnotationKind.BOX, x=980, y=990, x2=999, y2=999, text="Corner", precise=False),
+            ],
+            mapper_dual,
+        )
+        assert abs(canvas_dual._annotations[0].radius - 40.0) < 0.5
+        assert abs(canvas_dual._annotations[1].radius - 40.0) < 0.5
+        canvas_dual.repaint()
+        app.processEvents()
+    finally:
+        canvas_dual.close()
+        app.processEvents()
+
+

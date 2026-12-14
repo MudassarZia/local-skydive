@@ -15,6 +15,7 @@ from local_skydive.config import ThemeConfig
 from local_skydive.models import AnnotationKind, AnnotationSpec, ScreenRegion
 from local_skydive.overlay.win32_window import (
     ScreenMapping,
+    _pick_screen_mapping,
     exclude_window_from_capture,
     make_window_click_through,
     physical_to_logical_point,
@@ -128,6 +129,13 @@ class SkydiveOverlayCanvas(QWidget):
             self._ghost_trail = self._ghost_trail[-16:]
         self.update()
 
+    def _physical_to_logical_scale_at(self, sx: int, sy: int) -> float:
+        """Return exact logical-per-physical pixel ratio on the monitor containing (sx, sy)."""
+        if self._screen_mappings:
+            chosen = _pick_screen_mapping(sx, sy, self._screen_mappings)
+            return chosen.logical.width / max(1, chosen.physical.width)
+        return self._logical_desktop.width / max(1, self._desktop.width)
+
     def add_annotations(self, specs: list[AnnotationSpec], mapper: CoordinateMapper) -> None:
         now = time.monotonic()
         for spec in specs:
@@ -146,14 +154,8 @@ class SkydiveOverlayCanvas(QWidget):
                 qcolor = QColor(self._theme.accent)
 
             if spec.precise:
-                delta_px = max(10, int(round(spec.radius)))
-                probe_x = (
-                    sx - delta_px
-                    if (sx + delta_px) >= self._desktop.right
-                    else sx + delta_px
-                )
-                lx_probe, _ = self._screen_to_canvas(probe_x, sy)
-                radius_logical = max(12.0, abs(lx_probe - lx))
+                phys_to_logi = self._physical_to_logical_scale_at(sx, sy)
+                radius_logical = max(12.0, float(spec.radius) * phys_to_logi)
             else:
                 radius_logical = float(spec.radius)
 
@@ -266,15 +268,23 @@ class SkydiveOverlayCanvas(QWidget):
             path = QPainterPath()
             path.setFillRule(Qt.FillRule.OddEvenFill)
             path.addRect(QRectF(0, 0, self.width(), self.height()))
-            r = max(56.0 * scale, ann.radius * 2.2 * scale) * pulse
+            if ann.precise:
+                r = max(32.0 * scale, ann.radius * 1.15) * pulse
+                pen_style = Qt.PenStyle.SolidLine
+            else:
+                r = max(72.0 * scale, ann.radius * 1.8 * scale) * pulse
+                pen_style = Qt.PenStyle.DashLine
             path.addEllipse(QPointF(ann.x, ann.y), r, r)
             dim = QColor(8, 12, 20, int(130 * fade))
             painter.fillPath(path, dim)
-            painter.setPen(QPen(col, 2.8 * scale))
+            painter.setPen(QPen(col, 2.8 * scale, pen_style, Qt.PenCapStyle.RoundCap))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(QPointF(ann.x, ann.y), r, r)
             if ann.text:
-                self._draw_label_pill(painter, ann.x, ann.y - r - 22.0 * scale, ann.text, col, fade, scale)
+                label_y = ann.y - r - 22.0 * scale
+                if label_y < 28.0 * scale:
+                    label_y = ann.y + r + 22.0 * scale
+                self._draw_label_pill(painter, ann.x, label_y, ann.text, col, fade, scale)
             return
 
         if ann.kind == AnnotationKind.RIPPLE:
@@ -317,7 +327,10 @@ class SkydiveOverlayCanvas(QWidget):
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawEllipse(QPointF(ann.x, ann.y), r, r)
             if ann.text:
-                self._draw_label_pill(painter, ann.x, ann.y - r - 22.0 * scale, ann.text, col, fade, scale)
+                label_y = ann.y - r - 22.0 * scale
+                if label_y < 28.0 * scale:
+                    label_y = ann.y + r + 22.0 * scale
+                self._draw_label_pill(painter, ann.x, label_y, ann.text, col, fade, scale)
             return
 
         if ann.kind == AnnotationKind.BOX:
@@ -343,12 +356,13 @@ class SkydiveOverlayCanvas(QWidget):
                 half_h = max(44.0 * scale, ann.radius * 1.1 * scale)
                 rx1, ry1 = ann.x - half_w, ann.y - half_h
                 rx2, ry2 = ann.x + half_w, ann.y + half_h
-            rect = QRectF(
-                max(2.0, rx1),
-                max(2.0, ry1),
-                max(18.0 * scale, min(self.width() - 4.0, rx2) - max(2.0, rx1)),
-                max(18.0 * scale, min(self.height() - 4.0, ry2) - max(2.0, ry1)),
-            )
+            max_w_avail = max(4.0, self.width() - 4.0)
+            max_h_avail = max(4.0, self.height() - 4.0)
+            bw = max(min(18.0 * scale, max_w_avail), min(max_w_avail, rx2 - rx1))
+            bh = max(min(18.0 * scale, max_h_avail), min(max_h_avail, ry2 - ry1))
+            bx = max(2.0, min(self.width() - bw - 2.0, rx1))
+            by = max(2.0, min(self.height() - bh - 2.0, ry1))
+            rect = QRectF(bx, by, bw, bh)
             fill = QColor(ann.color)
             fill.setAlpha(int((32 if ann.precise else 38) * fade))
             pen_style = Qt.PenStyle.SolidLine if ann.precise else Qt.PenStyle.DashLine
@@ -357,8 +371,11 @@ class SkydiveOverlayCanvas(QWidget):
             corner = 8.0 * scale if ann.precise else 14.0 * scale
             painter.drawRoundedRect(rect, corner, corner)
             if ann.text:
+                label_y = rect.top() - 20.0 * scale
+                if label_y < 28.0 * scale:
+                    label_y = rect.bottom() + 20.0 * scale
                 self._draw_label_pill(
-                    painter, rect.center().x(), rect.top() - 20.0 * scale, ann.text, col, fade, scale
+                    painter, rect.center().x(), label_y, ann.text, col, fade, scale
                 )
             return
 

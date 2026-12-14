@@ -43,6 +43,7 @@ AUTONOMY & SILENT EXECUTION RULES (STRICT):
 6. COORDINATES & ZOOM: ALL coordinates (`x, y, x2, y2, end_x, end_y`) are normalized 0..1000 relative to the provided image (0,0 = top-left; 1000,1000 = bottom-right). Prefer listed UIA coordinates when available. On a wide 5120x2160 monitor, if a button or text target is tiny or ambiguous, emit `zoom_region` (`x, y, end_x, end_y` in FULL-desktop 0..1000 coordinates) with `"status": "continue"` first to get a sharp close-up.
 7. SAFETY: Set `risk_hint: "high"` and accurate `target_description` before Send/Post/Delete/Buy/Checkout/Security actions so the safety layer can confirm. Never attempt to automate UAC/security dialogs or destructive shell commands.
 8. COMPLETION: Set `"status": "done"` with a `done` action (or empty actions) as soon as the user's goal is visually verified on screen—silently (`"speech": ""`) unless they asked a question.
+9. SKYDIVE SETTINGS QUESTIONS: Local Skydive's own floating HUD bar is hidden from screenshots. If the user asks how to change a Local Skydive setting (e.g. "How do I do that?" right after a safety block mentioning 'Block Terminals', 'Confirm High-Stakes', or 'Voice TTS'), do NOT re-run the blocked task; answer concisely in `"speech"` with `"actions": []` and `"status": "done"`, telling them to click the "Settings" button on the Local Skydive HUD bar and toggle the checkbox.
 """
 
 SYSTEM_PROMPT_GUIDE = """You are Local Skydive in VISUAL GUIDE MODE (non-destructive visual coach).
@@ -73,7 +74,7 @@ RULES:
 - ALL coordinates are normalized 0..1000 relative to the provided image.
 - HIGH-RES PRECISION: If the target icon, button, or text is small on a 5120x2160 screen and not in the listed UIA coordinates, emit a `zoom_region` action (`x, y, end_x, end_y` in FULL-desktop 0..1000 coordinates covering a generous ~14-22% area around the target) with `"status": "continue"` FIRST so you get a magnified close-up before annotating or reading it!
 - CLEAN, GENERAL OR UIA-ANCHORED HIGHLIGHTS: Only draw 1 purposeful annotation when needed—avoid cluttering the screen. Put the exact UI control name in `text` when highlighting a button/control so the overlay can snap precisely to it. When highlighting a paragraph, area, or unindexed web text where pinpoint precision isn't guaranteed, use a generous `box` covering the general area rather than a tight circle or arrow that could miss.
-- CONCISE SPEECH: Leave `"speech": ""` if the visual highlight/label already answers the request, or keep `"speech"` ultra-brief (max 15 words) when the user explicitly asked a question or needs spoken explanation.
+- STAY SILENT BY DEFAULT: Leave `"speech": ""` (empty string) whenever the visual highlight and its label already answer the request. Do NOT add filler like "Here is the address bar" or "Highlighting the pricing text". ONLY populate `"speech"` (max 15 words) if the user explicitly asked a factual/how-to question (e.g. "What is...", "How do I...", "Why...") or if the target is missing (`"status": "needs_user"`). If asked how to change a Local Skydive setting (like 'Block Terminals'), tell them to click "Settings" on the Local Skydive HUD bar and toggle the checkbox.
 """
 
 
@@ -114,11 +115,16 @@ def build_observation_user_message(
             "(If you need a wider/different area, zoom_region uses full-desktop 0..1000 coords, or emit reset_zoom.)"
         )
     if window.ui_elements:
-        # Convert UIA centers to normalized [0..1000] relative to current capture_region for super-accurate grounding
+        # Convert interactive UIA centers to normalized [0..1000] relative to current capture_region
+        # (skip static Text=50020 controls here; they remain on window.ui_elements for annotation snapping)
         hints: list[str] = []
         denom_x = max(1, capture_region.width - 1)
         denom_y = max(1, capture_region.height - 1)
-        for el in window.ui_elements[:30]:
+        for el in window.ui_elements:
+            if len(hints) >= 30:
+                break
+            if el.get("type") == 50020:
+                continue
             cx = int(el.get("cx", 0))
             cy = int(el.get("cy", 0))
             if (

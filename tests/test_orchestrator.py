@@ -930,6 +930,7 @@ def test_autonomous_open_app_and_win_key_from_powershell_silent_execution_and_bl
     )
     orch2.run_task("Open Notepad via Start")
     assert ctrl2.events == [("hotkey", ["win"]), ("type_text", "Notepad", True)]
+    assert spoken2 == []
 
     # 3. Genuine safety block suppresses misleading pre-action speech & annotations and speaks concisely
     active_win[0] = ps_win
@@ -1022,5 +1023,122 @@ def test_open_app_failure_retries_next_step_guide_blocks_open_app_and_uia_snaps_
     sx, sy = screen.mapper.norm_to_screen(drawn_guide[0].x, drawn_guide[0].y)
     assert abs(sx - 2494) <= 6
     assert abs(sy - 2136) <= 6
+
+
+def test_batched_open_app_reobserves_before_typing_focus_switch_resolved_confirm_and_guide_silence() -> None:
+    from local_skydive.control.app_launcher import InstalledApp, LaunchResult
+
+    cfg = AppConfig()
+    cfg.control.action_gap_ms = 0
+    screen = _FakeScreen(5120, 2160)
+
+    ps_win = WindowContext(hwnd=101, pid=50, process_name="powershell.exe", title="Windows PowerShell")
+    notepad_win = WindowContext(hwnd=202, pid=60, process_name="Notepad.exe", title="Untitled - Notepad")
+    chrome_win = WindowContext(hwnd=303, pid=70, process_name="chrome.exe", title="Google Chrome")
+
+    # 1. If model batches open_app("Notepad") + type_text("Hello") in ONE turn with status="done",
+    # orchestrator MUST break after open_app and re-observe the opened window on Step 2 before typing!
+    active_win = [ps_win]
+    ctrl1 = _FakeController()
+    launched: list[str] = []
+
+    def fake_launch(query: str, _bt: bool) -> LaunchResult:
+        launched.append(query)
+        active_win[0] = notepad_win
+        return LaunchResult(launched=True, app_name="Notepad", app_id="Microsoft.WindowsNotepad!App")
+
+    vlm1 = _SequenceVLM(
+        [
+            '{"actions":[{"type":"open_app","text":"Notepad"},{"type":"type_text","text":"Blind premature text"}],"speech":"Opening","status":"done"}',
+            '{"actions":[{"type":"type_text","text":"Clean thought after observing Notepad"},{"type":"done"}],"speech":"","status":"done"}',
+        ]
+    )
+    spoken1: list[str] = []
+    orch1 = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm1,  # type: ignore[arg-type]
+        controller=ctrl1,  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(on_speech=spoken1.append),
+        window_provider=lambda **_: active_win[0],
+        app_launcher=fake_launch,
+    )
+    orch1.run_task("open Notepad and type a thought")
+    assert launched == ["Notepad"]
+    assert len(vlm1.received_messages) == 2
+    assert ctrl1.events == [("type_text", "Clean thought after observing Notepad", False)]
+    assert spoken1 == []
+
+    # 2. Batched click on unfocused Chrome + type_text while PowerShell is foreground waits for focus change!
+    active_win[0] = ps_win
+
+    class _DelayedFocusClickCtrl(_FakeController):
+        def click(self, px: int, py: int, mapper: CoordinateMapper, button: str = "left", clicks: int = 1) -> None:
+            super().click(px, py, mapper, button=button, clicks=clicks)
+            threading.Timer(0.06, lambda: active_win.__setitem__(0, chrome_win)).start()
+
+    ctrl2 = _DelayedFocusClickCtrl()
+    vlm2 = _SequenceVLM(
+        [
+            '{"actions":[{"type":"click","x":500,"y":500,"target_description":"Search"},{"type":"type_text","text":"local skydive","press_enter":true}],"status":"done"}'
+        ]
+    )
+    orch2 = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm2,  # type: ignore[arg-type]
+        controller=ctrl2,  # type: ignore[arg-type]
+        window_provider=lambda **_: active_win[0],
+        point_window_provider=lambda _x, _y: chrome_win,
+    )
+    orch2.run_task("Search local skydive in Chrome")
+    assert len(ctrl2.events) == 2
+    assert ctrl2.events[1] == ("type_text", "local skydive", True)
+
+    # 3. OPEN_APP passes resolved_app to SafetyGuard ("bit" -> Bitwarden triggers CONFIRM!)
+    confirm_reqs: list[ConfirmationRequest] = []
+    launched3: list[str] = []
+    vlm3 = _SequenceVLM(['{"actions":[{"type":"open_app","text":"bit"}],"status":"done"}'])
+    orch3 = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm3,  # type: ignore[arg-type]
+        controller=_FakeController(),  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(
+            on_confirmation_request=lambda req: (
+                confirm_reqs.append(req),
+                threading.Timer(0.02, lambda: orch3.resolve_confirmation(False)).start(),
+            )
+        ),
+        window_provider=lambda **_: ps_win,
+        app_launcher=lambda q, _bt: (launched3.append(q), LaunchResult(launched=True))[1],
+        app_resolver=lambda _q: InstalledApp(name="Bitwarden", app_id="electron.app.Bitwarden"),
+    )
+    orch3.run_task("open bit")
+    assert len(confirm_reqs) == 1
+    assert confirm_reqs[0].decision.rule_id == "confirm_password_manager"
+    assert launched3 == []
+
+    # 4. Guide mode suppresses filler speech on pure visual highlight commands, but speaks on explicit questions
+    spoken_guide: list[str] = []
+    vlm_guide = _SequenceVLM(
+        [
+            '{"speech":"Here is the Pro Plan pricing text.","annotations":[{"kind":"box","x":60,"y":220,"x2":300,"y2":245,"text":"Pro Plan"}],"actions":[],"status":"done"}',
+            '{"speech":"The Pro Plan is $19/month.","annotations":[{"kind":"box","x":60,"y":220,"x2":300,"y2":245,"text":"Pro Plan"}],"actions":[],"status":"done"}',
+        ]
+    )
+    orch_guide = SkydiveOrchestrator(
+        config=AppConfig(initial_mode="guide"),
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_guide,  # type: ignore[arg-type]
+        controller=_FakeController(),  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(on_speech=spoken_guide.append),
+        window_provider=lambda **_: chrome_win,
+    )
+    orch_guide.run_task("Highlight the Pro Plan pricing text")
+    assert spoken_guide == []
+    orch_guide.run_task("How much is the Pro Plan?")
+    assert spoken_guide == ["The Pro Plan is $19/month."]
+
 
 

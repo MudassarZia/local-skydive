@@ -8,8 +8,10 @@ from collections.abc import Sequence
 
 from local_skydive.config import SafetyConfig
 from local_skydive.control.app_launcher import (
+    InstalledApp,
     has_unsafe_launch_syntax,
     is_blocked_security_app_reference,
+    is_password_manager_reference,
     is_terminal_app_reference,
     sanitize_app_query,
 )
@@ -254,6 +256,7 @@ class SafetyGuard:
         target_element_name: str = "",
         target_window: WindowContext | None = None,
         extra_windows: Sequence[WindowContext] | None = None,
+        resolved_app: InstalledApp | None = None,
     ) -> SafetyDecision:
         """Inspect a planned action against hard blocks and confirmation triggers.
 
@@ -278,7 +281,7 @@ class SafetyGuard:
             fg_sec = self._check_elevated_security(window)
             if fg_sec is not None:
                 return fg_sec
-            return self._evaluate_open_app(action)
+            return self._evaluate_open_app(action, resolved_app=resolved_app)
 
         # Pure OS-shell launcher/switcher shortcuts (Win, Win+S, Alt+Tab, Win+E, etc.) are handled by
         # Windows Shell rather than the foreground terminal or HUD, while UAC dialogs still hard-block.
@@ -335,7 +338,9 @@ class SafetyGuard:
             return confirm_decision
         return SafetyDecision(verdict=SafetyVerdict.ALLOW, reason="Passed safety checks")
 
-    def _evaluate_open_app(self, action: ActionSpec) -> SafetyDecision:
+    def _evaluate_open_app(
+        self, action: ActionSpec, *, resolved_app: InstalledApp | None = None
+    ) -> SafetyDecision:
         raw_name = (action.text or "").strip()
         if not raw_name or has_unsafe_launch_syntax(raw_name):
             return SafetyDecision(
@@ -344,46 +349,65 @@ class SafetyGuard:
                 reason=f"Blocked invalid or unsafe app launch target ({raw_name!r}).",
             )
         clean = sanitize_app_query(raw_name)
-        low = clean.lower()
+        if not clean:
+            return SafetyDecision(
+                verdict=SafetyVerdict.BLOCK,
+                rule_id="block_unsafe_app_launch",
+                reason=f"Blocked invalid or unsafe app launch target ({raw_name!r}).",
+            )
+        resolved_name = resolved_app.name if resolved_app is not None else ""
+        resolved_id = resolved_app.app_id if resolved_app is not None else ""
+        display_name = resolved_name or clean
+        combined_low = f"{clean} {resolved_name} {resolved_id}".lower()
 
-        if self.config.block_self_modification and ("skydive" in low or "local-skydive" in low):
+        if self.config.block_self_modification and (
+            "skydive" in combined_low or "local-skydive" in combined_low
+        ):
             return SafetyDecision(
                 verdict=SafetyVerdict.BLOCK,
                 rule_id="block_self_modification",
                 reason="Blocked launching or modifying Local Skydive itself.",
             )
 
-        if self.config.block_elevated_security_dialogs and is_blocked_security_app_reference(clean):
+        if self.config.block_elevated_security_dialogs and (
+            is_blocked_security_app_reference(clean)
+            or (resolved_app is not None and is_blocked_security_app_reference(resolved_name, resolved_id))
+        ):
             return SafetyDecision(
                 verdict=SafetyVerdict.BLOCK,
                 rule_id="block_security_process",
-                reason=f"Blocked launching restricted Windows security/admin tool ({clean}).",
+                reason=f"Blocked launching restricted Windows security/admin tool ({display_name}).",
             )
 
-        if self.config.block_terminals and is_terminal_app_reference(clean):
+        if self.config.block_terminals and (
+            is_terminal_app_reference(clean)
+            or (resolved_app is not None and is_terminal_app_reference(resolved_name, resolved_id))
+        ):
             return SafetyDecision(
                 verdict=SafetyVerdict.BLOCK,
                 rule_id="block_terminal",
                 reason=(
-                    f"Blocked launching terminal application ({clean}). "
+                    f"Blocked launching terminal application ({display_name}). "
                     "Disable 'Block Terminals' in settings if you explicitly want CLI automation."
                 ),
             )
 
         if self.config.confirm_high_stakes:
-            if any(pm in low for pm in ("bitwarden", "1password", "keepass")):
+            if is_password_manager_reference(clean) or (
+                resolved_app is not None and is_password_manager_reference(resolved_name, resolved_id)
+            ):
                 return SafetyDecision(
                     verdict=SafetyVerdict.CONFIRM,
                     rule_id="confirm_password_manager",
-                    reason=f"Opening password manager ({clean}).",
-                    requires_summary=f"Open {clean}?",
+                    reason=f"Opening password manager ({display_name}).",
+                    requires_summary=f"Open {display_name}?",
                 )
             if action.risk_hint == "high":
                 return SafetyDecision(
                     verdict=SafetyVerdict.CONFIRM,
                     rule_id="confirm_model_high_risk",
                     reason="Action flagged as high-stakes by model.",
-                    requires_summary=action.target_description or f"Open {clean}?",
+                    requires_summary=action.target_description or f"Open {display_name}?",
                 )
 
         return SafetyDecision(verdict=SafetyVerdict.ALLOW, reason="Passed app launch safety checks")
@@ -517,7 +541,7 @@ class SafetyGuard:
                             )
 
             # Password manager window confirmation
-            if "bitwarden" in proc or "1password" in proc or "keepass" in proc:
+            if is_password_manager_reference(proc):
                 return SafetyDecision(
                     verdict=SafetyVerdict.CONFIRM,
                     rule_id="confirm_password_manager",

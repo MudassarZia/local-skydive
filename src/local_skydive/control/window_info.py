@@ -6,6 +6,7 @@ import ctypes
 import os
 import time
 from collections import deque
+from collections.abc import Sequence
 from ctypes import wintypes
 
 from local_skydive.models import WindowContext
@@ -126,7 +127,7 @@ def _window_context_for_hwnd(
     *,
     include_uia: bool = False,
     uia_timeout_ms: int = 150,
-    max_elements: int = 35,
+    max_elements: int = 55,
 ) -> WindowContext:
     if not hwnd:
         return WindowContext()
@@ -162,7 +163,7 @@ def _window_context_for_hwnd(
 def get_foreground_window_context(
     include_uia: bool = False,
     uia_timeout_ms: int = 150,
-    max_elements: int = 35,
+    max_elements: int = 55,
 ) -> WindowContext:
     """Inspect the active foreground Windows window quickly (<5ms without UIA)."""
     hwnd = int(user32.GetForegroundWindow() or 0)
@@ -229,6 +230,25 @@ def restore_foreground_window(hwnd: int, timeout_s: float = 0.25) -> bool:
 
 
 _UIA_CONTAINER_TYPES = frozenset({50030, 50032, 50033})  # Document, Window, Pane
+_UIA_INTERACTIVE_TYPES = frozenset(
+    {
+        50000,  # Button
+        50002,  # CheckBox
+        50003,  # ComboBox
+        50004,  # Edit
+        50005,  # Hyperlink
+        50007,  # ListItem
+        50011,  # MenuItem
+        50013,  # RadioButton
+        50019,  # TabItem
+    }
+)
+_UIA_TEXT_TYPES = frozenset(
+    {
+        50020,  # Text
+        50035,  # HeaderItem
+    }
+)
 
 
 def _create_uia_client(timeout_ms: int = 150):
@@ -257,6 +277,60 @@ def _create_uia_client(timeout_ms: int = 150):
     )
 
 
+def _extract_uia_node(node) -> dict[str, object] | None:
+    try:
+        name = str(node.CurrentName or "").strip()
+    except Exception:
+        name = ""
+    try:
+        ctype = int(node.CurrentControlType)
+    except Exception:
+        ctype = 0
+    try:
+        r = node.CurrentBoundingRectangle
+        rect = (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:
+        rect = (0, 0, 0, 0)
+    if rect[2] <= rect[0] or rect[3] <= rect[1]:
+        return None
+    return {
+        "name": name[:120],
+        "type": ctype,
+        "cx": (rect[0] + rect[2]) // 2,
+        "cy": (rect[1] + rect[3]) // 2,
+        "rect": rect,
+    }
+
+
+def _probe_uia_point_with_client(uia, px: int, py: int) -> dict[str, object] | None:
+    elem = uia.ElementFromPoint(wintypes.POINT(int(px), int(py)))
+    if not elem:
+        return None
+    leaf = _extract_uia_node(elem)
+    if leaf is not None and leaf["name"]:
+        return leaf
+
+    # Walk up to 2 non-container ancestors (e.g. icon/span inside a Button/MenuItem)
+    walker = uia.ControlViewWalker
+    cur = elem
+    for _ in range(2):
+        parent = walker.GetParentElement(cur)
+        if not parent:
+            break
+        pinfo = _extract_uia_node(parent)
+        if pinfo is None:
+            cur = parent
+            continue
+        if int(pinfo["type"]) in _UIA_CONTAINER_TYPES:
+            break
+        if pinfo["name"]:
+            return pinfo
+        if leaf is None:
+            leaf = pinfo
+        cur = parent
+    return leaf
+
+
 def get_uia_element_at_point(px: int, py: int, timeout_ms: int = 150) -> dict[str, object] | None:
     """Best-effort, timeout-bounded UI Automation element metadata & rect beneath (px, py)."""
     try:
@@ -265,61 +339,39 @@ def get_uia_element_at_point(px: int, py: int, timeout_ms: int = 150) -> dict[st
         comtypes.CoInitialize()
         try:
             uia = _create_uia_client(timeout_ms=timeout_ms)
-            elem = uia.ElementFromPoint(wintypes.POINT(int(px), int(py)))
-            if not elem:
-                return None
-
-            def _extract(node) -> dict[str, object] | None:
-                try:
-                    name = str(node.CurrentName or "").strip()
-                except Exception:
-                    name = ""
-                try:
-                    ctype = int(node.CurrentControlType)
-                except Exception:
-                    ctype = 0
-                try:
-                    r = node.CurrentBoundingRectangle
-                    rect = (int(r.left), int(r.top), int(r.right), int(r.bottom))
-                except Exception:
-                    rect = (0, 0, 0, 0)
-                if rect[2] <= rect[0] or rect[3] <= rect[1]:
-                    return None
-                return {
-                    "name": name[:120],
-                    "type": ctype,
-                    "cx": (rect[0] + rect[2]) // 2,
-                    "cy": (rect[1] + rect[3]) // 2,
-                    "rect": rect,
-                }
-
-            leaf = _extract(elem)
-            if leaf is not None and leaf["name"]:
-                return leaf
-
-            # Walk up to 2 non-container ancestors (e.g. icon/span inside a Button/MenuItem)
-            walker = uia.ControlViewWalker
-            cur = elem
-            for _ in range(2):
-                parent = walker.GetParentElement(cur)
-                if not parent:
-                    break
-                pinfo = _extract(parent)
-                if pinfo is None:
-                    cur = parent
-                    continue
-                if int(pinfo["type"]) in _UIA_CONTAINER_TYPES:
-                    break
-                if pinfo["name"]:
-                    return pinfo
-                if leaf is None:
-                    leaf = pinfo
-                cur = parent
-            return leaf
+            return _probe_uia_point_with_client(uia, px, py)
         finally:
             comtypes.CoUninitialize()
     except Exception:
         return None
+
+
+def probe_uia_elements_at_points(
+    points: Sequence[tuple[int, int]], timeout_ms: int = 140
+) -> list[dict[str, object] | None]:
+    """Probe multiple screen points using one shared UIA COM client within a strict time budget."""
+    if not points:
+        return []
+    deadline = time.monotonic() + max(0.04, timeout_ms / 1000.0)
+    results: list[dict[str, object] | None] = [None] * len(points)
+    try:
+        import comtypes
+
+        comtypes.CoInitialize()
+        try:
+            uia = _create_uia_client(timeout_ms=timeout_ms)
+            for idx, (px, py) in enumerate(points):
+                if idx > 0 and time.monotonic() >= deadline:
+                    break
+                try:
+                    results[idx] = _probe_uia_point_with_client(uia, int(px), int(py))
+                except Exception:
+                    results[idx] = None
+        finally:
+            comtypes.CoUninitialize()
+    except Exception:
+        return results
+    return results
 
 
 def get_uia_element_name_at_point(px: int, py: int, timeout_ms: int = 150) -> str:
@@ -331,11 +383,14 @@ def get_uia_element_name_at_point(px: int, py: int, timeout_ms: int = 150) -> st
 
 
 def _try_collect_uia_elements(
-    hwnd: int, timeout_ms: int = 150, limit: int = 45
+    hwnd: int, timeout_ms: int = 150, limit: int = 55
 ) -> list[dict[str, object]]:
-    """Best-effort, strictly time-bounded BFS Windows UI Automation interactive element list."""
+    """Best-effort, strictly time-bounded BFS Windows UI Automation element list (controls + text)."""
     deadline = time.monotonic() + (timeout_ms / 1000.0)
-    results: list[dict[str, object]] = []
+    interactive_limit = max(1, min(limit, max(35, limit - 15)))
+    text_limit = max(0, limit - interactive_limit)
+    interactive: list[dict[str, object]] = []
+    texts: list[dict[str, object]] = []
     try:
         import comtypes
 
@@ -348,7 +403,11 @@ def _try_collect_uia_elements(
             # Walk shallow-to-deep via BFS TreeWalker with strict deadline so real-time loop never stalls
             walker = uia.ControlViewWalker
             queue = deque([(root, 0)])
-            while queue and len(results) < limit and time.monotonic() < deadline:
+            while (
+                queue
+                and (len(interactive) < interactive_limit or len(texts) < text_limit)
+                and time.monotonic() < deadline
+            ):
                 elem, depth = queue.popleft()
                 if depth > 7:
                     continue
@@ -356,28 +415,31 @@ def _try_collect_uia_elements(
                     name = (elem.CurrentName or "").strip()
                     ctype = int(elem.CurrentControlType)
                     is_offscreen = bool(elem.CurrentIsOffscreen)
-                    if name and not is_offscreen and ctype in {
-                        50000,  # Button
-                        50002,  # CheckBox
-                        50003,  # ComboBox
-                        50004,  # Edit
-                        50005,  # Hyperlink
-                        50007,  # ListItem
-                        50011,  # MenuItem
-                        50013,  # RadioButton
-                        50019,  # TabItem
-                    }:
-                        r = elem.CurrentBoundingRectangle
-                        if r.right > r.left and r.bottom > r.top:
-                            results.append(
-                                {
-                                    "name": name[:80],
-                                    "type": ctype,
-                                    "cx": (int(r.left) + int(r.right)) // 2,
-                                    "cy": (int(r.top) + int(r.bottom)) // 2,
-                                    "rect": (int(r.left), int(r.top), int(r.right), int(r.bottom)),
-                                }
-                            )
+                    if name and not is_offscreen:
+                        if ctype in _UIA_INTERACTIVE_TYPES and len(interactive) < interactive_limit:
+                            r = elem.CurrentBoundingRectangle
+                            if r.right > r.left and r.bottom > r.top:
+                                interactive.append(
+                                    {
+                                        "name": name[:80],
+                                        "type": ctype,
+                                        "cx": (int(r.left) + int(r.right)) // 2,
+                                        "cy": (int(r.top) + int(r.bottom)) // 2,
+                                        "rect": (int(r.left), int(r.top), int(r.right), int(r.bottom)),
+                                    }
+                                )
+                        elif ctype in _UIA_TEXT_TYPES and len(texts) < text_limit:
+                            r = elem.CurrentBoundingRectangle
+                            if r.right > r.left and r.bottom > r.top:
+                                texts.append(
+                                    {
+                                        "name": name[:120],
+                                        "type": ctype,
+                                        "cx": (int(r.left) + int(r.right)) // 2,
+                                        "cy": (int(r.top) + int(r.bottom)) // 2,
+                                        "rect": (int(r.left), int(r.top), int(r.right), int(r.bottom)),
+                                    }
+                                )
                     if depth < 7:
                         child = walker.GetFirstChildElement(elem)
                         sibling_count = 0
@@ -391,4 +453,4 @@ def _try_collect_uia_elements(
             comtypes.CoUninitialize()
     except Exception:
         return []
-    return results
+    return interactive + texts

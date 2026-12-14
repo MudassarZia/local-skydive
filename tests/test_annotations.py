@@ -106,3 +106,125 @@ def test_point_provider_fallback_arrow_edge_snap_spotlight_and_ripple_passthroug
         [ripple], mapper, empty_win, point_element_info_provider=fake_point_info
     )[0]
     assert out_ripple == ripple
+
+
+def test_wide_bars_text_snapping_word_boundaries_unnamed_leaves_large_box_zoom_and_ring_probe() -> None:
+    from local_skydive.agent.prompts import build_observation_user_message
+    from local_skydive.models import ScreenRegion
+
+    mapper = CoordinateMapper.full_screen(5120, 2160)
+    win = WindowContext(
+        hwnd=3,
+        pid=300,
+        process_name="chrome.exe",
+        title="Chrome",
+        ui_elements=[
+            # 1. Wide thin browser address bar (73% of 5120px width, 112px tall)
+            {
+                "name": "Address and search bar",
+                "type": 50004,
+                "cx": 2440,
+                "cy": 232,
+                "rect": (560, 176, 4320, 288),
+            },
+            # 2. Static UIA Text element (type 50020) for accurate text highlighting
+            {
+                "name": "Pro Plan: $19/month - Unlimited local models",
+                "type": 50020,
+                "cx": 820,
+                "cy": 500,
+                "rect": (320, 480, 1320, 520),
+            },
+            # 3. Short buttons ("OK", "No") that must NEVER false-match "Outlook" or "Notepad"!
+            {"name": "OK", "type": 50000, "cx": 2000, "cy": 1000, "rect": (1960, 980, 2040, 1020)},
+            {"name": "No", "type": 50000, "cx": 2100, "cy": 1000, "rect": (2060, 980, 2140, 1020)},
+            # 4. Tiny control sitting in the middle of a large area box
+            {"name": "Tiny Toggle", "type": 50002, "cx": 3200, "cy": 1200, "rect": (3185, 1185, 3215, 1215)},
+        ],
+    )
+
+    # Wide browser Address Bar snaps cleanly with precise=True!
+    addr_ann = AnnotationSpec(kind=AnnotationKind.BOX, x=110, y=40, x2=850, y2=75, text="Address and search bar")
+    snapped_addr = refine_annotations([addr_ann], mapper, win)[0]
+    assert snapped_addr.precise is True
+    x1, y1 = mapper.norm_to_screen(snapped_addr.x, snapped_addr.y)
+    x2, y2 = mapper.norm_to_screen(snapped_addr.x2 or 0, snapped_addr.y2 or 0)
+    assert abs(x1 - 555) <= 8 and abs(x2 - 4325) <= 8
+    assert abs(y1 - 171) <= 8 and abs(y2 - 293) <= 8
+
+    # Static UIA Text element snaps cleanly, while prompt interactive hints skip type=50020
+    text_ann = AnnotationSpec(kind=AnnotationKind.BOX, x=60, y=220, x2=280, y2=245, text="Pro Plan")
+    snapped_text = refine_annotations([text_ann], mapper, win)[0]
+    assert snapped_text.precise is True
+    msg = build_observation_user_message(
+        goal="Highlight Pro Plan",
+        image_data_url="data:image/jpeg;base64,AA==",
+        image_size=(1920, 810),
+        capture_region=mapper.capture_region,
+        virtual_desktop=mapper.virtual_desktop,
+        window=win,
+        step_index=1,
+        recent_history=[],
+    )
+    prompt_text = str(msg["content"][0]["text"])  # type: ignore[index]
+    assert "Address and search bar@" in prompt_text
+    assert "Pro Plan: $19/month" not in prompt_text
+
+    # Whole-word matching prevents "Outlook" -> "OK" and "Notepad" -> "No" false snaps
+    outlook_ann = AnnotationSpec(kind=AnnotationKind.CIRCLE, x=390, y=463, text="Outlook")
+    notepad_ann = AnnotationSpec(kind=AnnotationKind.CIRCLE, x=410, y=463, text="Notepad")
+    assert refine_annotations([outlook_ann], mapper, win)[0].precise is False
+    assert refine_annotations([notepad_ann], mapper, win)[0].precise is False
+
+    # Unnamed UIA leaf from ElementFromPoint must NOT snap a labeled annotation
+    def unnamed_provider(_x: int, _y: int) -> dict[str, object]:
+        return {"name": "", "type": 50006, "cx": 2500, "cy": 1500, "rect": (2460, 1470, 2540, 1530)}
+
+    labeled_miss = AnnotationSpec(kind=AnnotationKind.CIRCLE, x=488, y=694, text="Compose")
+    assert (
+        refine_annotations(
+            [labeled_miss], mapper, WindowContext(), point_element_info_provider=unnamed_provider
+        )[0].precise
+        is False
+    )
+
+    # Large deliberate unlabeled general BOX must NOT collapse onto tiny 30x30 control at its center
+    large_area = AnnotationSpec(kind=AnnotationKind.BOX, x=550, y=480, x2=700, y2=630, text="This area")
+    kept_area = refine_annotations([large_area], mapper, win)[0]
+    assert kept_area.precise is False
+    assert kept_area.x == 550.0 and kept_area.x2 == 700.0
+
+    # Zoomed crop: control whose center is outside the zoomed capture_region must NOT clamp & mark precise=True
+    zoomed_mapper = CoordinateMapper(
+        virtual_desktop=ScreenRegion(left=0, top=0, width=5120, height=2160),
+        capture_region=ScreenRegion(left=2000, top=1000, width=600, height=400),
+    )
+    edge_win = WindowContext(
+        hwnd=4,
+        pid=400,
+        process_name="chrome.exe",
+        title="Chrome",
+        ui_elements=[
+            {"name": "Submit", "type": 50000, "cx": 2660, "cy": 1130, "rect": (2560, 1100, 2760, 1160)},
+        ],
+    )
+    edge_ann = AnnotationSpec(kind=AnnotationKind.CIRCLE, x=950, y=325, text="Submit")
+    assert refine_annotations([edge_ann], zoomed_mapper, edge_win)[0].precise is False
+
+    # Cardinal ring probe recovers a labeled target missed by 45px (even if center lands on neighbor "Cancel")
+    def neighbor_probe(px: int, py: int) -> dict[str, object] | None:
+        if 2400 <= px <= 2480 and 1000 <= py <= 1040:
+            return {"name": "Cancel", "type": 50000, "cx": 2440, "cy": 1020, "rect": (2400, 1000, 2480, 1040)}
+        if 2500 <= px <= 2580 and 1000 <= py <= 1040:
+            return {"name": "Send", "type": 50000, "cx": 2540, "cy": 1020, "rect": (2500, 1000, 2580, 1040)}
+        return None
+
+    ax, ay = mapper.screen_to_norm(2460, 1020)  # Landed on "Cancel", 40px left of "Send"
+    send_ann = AnnotationSpec(kind=AnnotationKind.CIRCLE, x=ax, y=ay, text="Send")
+    recovered = refine_annotations(
+        [send_ann], mapper, WindowContext(), point_element_info_provider=neighbor_probe
+    )[0]
+    assert recovered.precise is True
+    rx, ry = mapper.norm_to_screen(recovered.x, recovered.y)
+    assert abs(rx - 2540) <= 6 and abs(ry - 1020) <= 6
+

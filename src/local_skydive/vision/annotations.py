@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from local_skydive.models import AnnotationKind, AnnotationSpec, ScreenRegion, WindowContext
 from local_skydive.vision.coordinates import CoordinateMapper
@@ -60,7 +60,9 @@ def _label_match_score(ann_text: str, element_name: str) -> float | None:
     q_phrase = " ".join(q_tokens)
     if q_phrase == el_clean:
         return 1.0
-    if q_phrase in el_clean or el_clean in q_phrase:
+    if re.search(rf"\b{re.escape(q_phrase)}\b", el_clean):
+        return 0.90
+    if len(el_clean) >= 3 and re.search(rf"\b{re.escape(el_clean)}\b", q_phrase):
         return 0.85
     el_tokens = set(re.findall(r"[a-z0-9]+", el_clean))
     overlap = sum(1 for t in q_tokens if t in el_tokens)
@@ -84,10 +86,18 @@ def _is_reasonable_control_rect(rect: tuple[int, int, int, int], desktop: Screen
     left, top, right, bottom = rect
     w = right - left
     h = bottom - top
-    max_w = max(240, int(desktop.width * 0.42))
-    max_h = max(120, int(desktop.height * 0.28))
-    max_area = int(desktop.width * desktop.height * 0.15)
-    return 10 <= w <= max_w and 10 <= h <= max_h and (w * h) <= max_area
+    if w < 10 or h < 10:
+        return False
+    desktop_area = max(1, desktop.width * desktop.height)
+    if (w * h) > int(desktop_area * 0.18):
+        return False
+    # Allow wide thin bars (browser address bars, search inputs, email rows, single lines of text)
+    thin_bar_max_h = max(120, int(desktop.height * 0.14))
+    if h <= thin_bar_max_h and w <= int(desktop.width * 0.92):
+        return True
+    max_w = max(240, int(desktop.width * 0.48))
+    max_h = max(140, int(desktop.height * 0.30))
+    return w <= max_w and h <= max_h
 
 
 def _point_to_rect_distance(px: float, py: float, rect: tuple[int, int, int, int]) -> float:
@@ -97,9 +107,45 @@ def _point_to_rect_distance(px: float, py: float, rect: tuple[int, int, int, int
     return math.hypot(dx, dy)
 
 
-def _rect_intersects_region(rect: tuple[int, int, int, int], region: ScreenRegion) -> bool:
+def _rect_visible_in_region(rect: tuple[int, int, int, int], region: ScreenRegion) -> bool:
+    """Return True if a control's center and majority area lie inside `region` (avoids zoomed clamping)."""
     left, top, right, bottom = rect
-    return right > region.left and left < region.right and bottom > region.top and top < region.bottom
+    cx = (left + right) / 2.0
+    cy = (top + bottom) / 2.0
+    if not (region.left <= cx < region.right and region.top <= cy < region.bottom):
+        return False
+    ix1 = max(left, region.left)
+    iy1 = max(top, region.top)
+    ix2 = min(right, region.right)
+    iy2 = min(bottom, region.bottom)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return False
+    vis_area = (ix2 - ix1) * (iy2 - iy1)
+    total_area = max(1, (right - left) * (bottom - top))
+    return (vis_area / total_area) >= 0.60
+
+
+def _is_compatible_with_drawn_box(
+    rect: tuple[int, int, int, int],
+    drawn_box_size: tuple[int, int] | None,
+    score: float | None,
+) -> bool:
+    """Prevent collapsing a large deliberate area BOX onto a tiny unrelated nested sub-control."""
+    if drawn_box_size is None:
+        return True
+    box_w, box_h = drawn_box_size
+    rect_w = rect[2] - rect[0]
+    rect_h = rect[3] - rect[1]
+    # Unlabeled/generic large box is an intentional general region highlight
+    if score is None and ((box_w >= 240 and box_h >= 120) or (box_w * box_h >= 24000)):
+        return False
+    return not (
+        box_w >= 200
+        and box_h >= 100
+        and rect_w < box_w * 0.28
+        and rect_h < box_h * 0.40
+        and (score is None or score < 0.95)
+    )
 
 
 def _find_best_uia_rect(
@@ -109,13 +155,23 @@ def _find_best_uia_rect(
     mapper: CoordinateMapper,
     window: WindowContext,
     point_element_info_provider: Callable[[int, int], dict[str, object] | None] | None,
+    points_element_info_provider: Callable[[Sequence[tuple[int, int]]], list[dict[str, object] | None]] | None = None,
+    drawn_box_size: tuple[int, int] | None = None,
 ) -> tuple[int, int, int, int] | None:
     """Locate a high-confidence UIA bounding rect for an annotation, or None if unverified."""
     desktop = mapper.virtual_desktop
     capture = mapper.capture_region
     has_label = bool(_meaningful_tokens(ann.text))
-    max_named_dist = max(200.0, capture.width * 0.065)
+    max_named_dist = max(220.0, capture.width * 0.075)
     max_unnamed_dist = max(44.0, capture.width * 0.015)
+
+    # If the model intentionally drew a large unlabeled area box, keep it as a general region highlight
+    if (
+        drawn_box_size is not None
+        and not has_label
+        and ((drawn_box_size[0] >= 240 and drawn_box_size[1] >= 120) or (drawn_box_size[0] * drawn_box_size[1] >= 24000))
+    ):
+        return None
 
     best_rect: tuple[int, int, int, int] | None = None
     best_rank: tuple[float, float, float] | None = None
@@ -124,7 +180,7 @@ def _find_best_uia_rect(
         rect = _parse_rect(el.get("rect"))
         if rect is None or not _is_reasonable_control_rect(rect, desktop):
             continue
-        if not _rect_intersects_region(rect, capture):
+        if not _rect_visible_in_region(rect, capture):
             continue
         ctype = el.get("type")
         if isinstance(ctype, int) and ctype in _CONTAINER_CONTROL_TYPES:
@@ -143,10 +199,14 @@ def _find_best_uia_rect(
                 continue
             if center_dist > max_named_dist and edge_dist > max_named_dist * 0.75:
                 continue
+            if not _is_compatible_with_drawn_box(rect, drawn_box_size, score):
+                continue
             # Prefer higher label match score, then closer distance, then tighter control
             rank = (-score, edge_dist, area)
         else:
             if edge_dist > max_unnamed_dist:
+                continue
+            if not _is_compatible_with_drawn_box(rect, drawn_box_size, None):
                 continue
             # Prefer direct containment (edge_dist == 0), then tightest rect, then closest center
             rank = (edge_dist, area if edge_dist == 0 else center_dist, area)
@@ -158,29 +218,95 @@ def _find_best_uia_rect(
     if best_rect is not None:
         return best_rect
 
-    # Fallback: live UIA ElementFromPoint probe (covers taskbar, background windows, menus)
-    if point_element_info_provider is not None:
-        try:
-            info = point_element_info_provider(ax, ay)
-        except Exception:
-            info = None
-        if isinstance(info, dict):
-            rect = _parse_rect(info.get("rect"))
-            ctype = info.get("type")
-            el_name = str(info.get("name", "") or "")
-            if (
-                rect is not None
-                and _is_reasonable_control_rect(rect, desktop)
-                and _rect_intersects_region(rect, capture)
-                and not (isinstance(ctype, int) and ctype in _CONTAINER_CONTROL_TYPES)
-            ):
-                if has_label and el_name:
-                    score = _label_match_score(ann.text, el_name)
-                    if score is not None and score < 0.5:
-                        return None
-                return rect
+    # Fallback: live UIA ElementFromPoint probe (covers taskbar, background windows, menus, deep DOMs)
+    if points_element_info_provider is None and point_element_info_provider is None:
+        return None
 
-    return None
+    probe_pts: list[tuple[int, int]] = [(ax, ay)]
+    if has_label:
+        # Probe a small cardinal ring around (ax, ay) to recover slightly jittered labeled VLM targets
+        step = max(24, min(72, int(capture.width * 0.014)))
+        for dx, dy in ((-step, 0), (step, 0), (0, -step), (0, step)):
+            px_p = max(capture.left, min(capture.right - 1, ax + dx))
+            py_p = max(capture.top, min(capture.bottom - 1, ay + dy))
+            if (px_p, py_p) not in probe_pts:
+                probe_pts.append((px_p, py_p))
+
+    probed_infos: list[dict[str, object] | None]
+    if points_element_info_provider is not None:
+        try:
+            probed_infos = list(points_element_info_provider(probe_pts))
+        except Exception:
+            probed_infos = []
+    else:
+        probed_infos = []
+        assert point_element_info_provider is not None
+        for pt_idx, (px_p, py_p) in enumerate(probe_pts):
+            try:
+                info = point_element_info_provider(px_p, py_p)
+            except Exception:
+                info = None
+            probed_infos.append(info)
+            # Short-circuit if center probe already gave a strong valid match
+            if pt_idx == 0 and isinstance(info, dict):
+                rect0 = _parse_rect(info.get("rect"))
+                ctype0 = info.get("type")
+                name0 = str(info.get("name", "") or "").strip()
+                if (
+                    rect0 is not None
+                    and _is_reasonable_control_rect(rect0, desktop)
+                    and _rect_visible_in_region(rect0, capture)
+                    and not (isinstance(ctype0, int) and ctype0 in _CONTAINER_CONTROL_TYPES)
+                ):
+                    if not has_label:
+                        if _is_compatible_with_drawn_box(rect0, drawn_box_size, None):
+                            return rect0
+                        return None
+                    if name0:
+                        sc0 = _label_match_score(ann.text, name0)
+                        if sc0 is not None and sc0 >= 0.5 and _is_compatible_with_drawn_box(rect0, drawn_box_size, sc0):
+                            return rect0
+
+    best_probe_rect: tuple[int, int, int, int] | None = None
+    best_probe_rank: tuple[float, float, float] | None = None
+    for idx, info in enumerate(probed_infos):
+        if not isinstance(info, dict):
+            continue
+        rect = _parse_rect(info.get("rect"))
+        ctype = info.get("type")
+        el_name = str(info.get("name", "") or "").strip()
+        if (
+            rect is None
+            or not _is_reasonable_control_rect(rect, desktop)
+            or not _rect_visible_in_region(rect, capture)
+            or (isinstance(ctype, int) and ctype in _CONTAINER_CONTROL_TYPES)
+        ):
+            continue
+        if has_label:
+            # Never snap a labeled annotation onto an unnamed UIA leaf!
+            if not el_name:
+                continue
+            score = _label_match_score(ann.text, el_name)
+            if score is None or score < 0.5:
+                continue
+            if not _is_compatible_with_drawn_box(rect, drawn_box_size, score):
+                continue
+            edge_dist = _point_to_rect_distance(ax, ay, rect)
+            area = float((rect[2] - rect[0]) * (rect[3] - rect[1]))
+            rank = (-score, edge_dist, area)
+        else:
+            if idx > 0:
+                continue
+            if not _is_compatible_with_drawn_box(rect, drawn_box_size, None):
+                continue
+            area = float((rect[2] - rect[0]) * (rect[3] - rect[1]))
+            rank = (0.0, 0.0, area)
+
+        if best_probe_rank is None or rank < best_probe_rank:
+            best_probe_rank = rank
+            best_probe_rect = rect
+
+    return best_probe_rect
 
 
 def _nearest_point_on_rect(
@@ -201,6 +327,7 @@ def refine_annotations(
     window: WindowContext,
     *,
     point_element_info_provider: Callable[[int, int], dict[str, object] | None] | None = None,
+    points_element_info_provider: Callable[[Sequence[tuple[int, int]]], list[dict[str, object] | None]] | None = None,
 ) -> list[AnnotationSpec]:
     """Snap VLM annotations to real UIA control bounds when confident, or keep as general highlights."""
     if not specs:
@@ -216,9 +343,11 @@ def refine_annotations(
             continue
 
         px, py = mapper.norm_to_screen(ann.x, ann.y)
+        drawn_box_size: tuple[int, int] | None = None
         if ann.kind == AnnotationKind.BOX and ann.x2 is not None and ann.y2 is not None:
             px2, py2 = mapper.norm_to_screen(ann.x2, ann.y2)
             ax, ay = (px + px2) // 2, (py + py2) // 2
+            drawn_box_size = (abs(px2 - px), abs(py2 - py))
         elif ann.kind == AnnotationKind.ARROW and ann.x2 is not None and ann.y2 is not None:
             ax, ay = mapper.norm_to_screen(ann.x2, ann.y2)
         else:
@@ -231,6 +360,8 @@ def refine_annotations(
             mapper,
             window,
             point_element_info_provider,
+            points_element_info_provider=points_element_info_provider,
+            drawn_box_size=drawn_box_size,
         )
         if snapped is None:
             refined.append(ann)

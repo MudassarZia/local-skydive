@@ -7,6 +7,7 @@ import re
 import shutil
 import threading
 import time
+import unicodedata
 from collections.abc import Callable, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -89,20 +90,43 @@ TERMINAL_APP_KEYWORDS: tuple[str, ...] = (
     "powershell",
     "pwsh",
     "command prompt",
+    "anaconda prompt",
+    "developer prompt",
     "cmd.exe",
     "windowsterminal",
     "windows terminal",
     "conhost",
     "git bash",
+    "git cmd",
     "mintty",
     "alacritty",
     "wezterm",
     "hyper",
-    "wsl",
+    "cygwin",
+    "msys2",
+    "cmder",
+    "conemu",
+    "tabby",
 )
 
-TERMINAL_EXACT_NAMES: frozenset[str] = frozenset(
-    {"cmd", "wt", "terminal", "bash", "sh", "zsh", "wsl", "powershell", "pwsh"}
+TERMINAL_NAME_WORD_RE = re.compile(
+    r"\b(?:cmd|wt|terminal|bash|sh|zsh|wsl|powershell|pwsh|conhost|mintty|alacritty|wezterm|hyper|cygwin|msys2|cmder|conemu|kitty|tabby)\b",
+    re.IGNORECASE,
+)
+
+TERMINAL_APPID_KEYWORDS: tuple[str, ...] = (
+    "cmd.exe",
+    "powershell.exe",
+    "powershell_ise.exe",
+    "pwsh.exe",
+    "windowsterminal",
+    "wt.exe",
+    "conhost.exe",
+    "bash.exe",
+    "wsl.exe",
+    "mintty",
+    "alacritty",
+    "wezterm",
 )
 
 BLOCKED_SECURITY_APP_KEYWORDS: tuple[str, ...] = (
@@ -117,7 +141,35 @@ BLOCKED_SECURITY_APP_KEYWORDS: tuple[str, ...] = (
     "logonui",
     "secpol",
     "gpedit",
+    "windows security",
+    "sechealthui",
+    "windows defender",
+    "wf.msc",
+    "microsoft.windows.shell.rundialog",
+    "msconfig",
+    "system configuration",
+    "services.msc",
+    "task scheduler",
+    "computer management",
+    "recoverydrive",
+    "recovery drive",
 )
+
+BLOCKED_SECURITY_EXACT_NAMES: frozenset[str] = frozenset({"run", "services", "run dialog"})
+
+PASSWORD_MANAGER_KEYWORDS: tuple[str, ...] = (
+    "bitwarden",
+    "1password",
+    "keepass",
+    "dashlane",
+    "lastpass",
+    "proton pass",
+    "nordpass",
+    "enpass",
+    "roboform",
+)
+
+NON_APP_DOC_SUFFIXES: tuple[str, ...] = (".url", ".html", ".htm", ".pdf", ".txt", ".chm")
 
 UNSAFE_LAUNCH_CHARS_RE = re.compile(r"[&|;<>`$\r\n%]")
 UNSAFE_CLI_FLAG_RE = re.compile(r"(?:^|\s)(?:/[ck]|-enc(?:odedcommand)?|-command|-exec)\b", re.IGNORECASE)
@@ -142,9 +194,17 @@ _catalog_cache: list[InstalledApp] = []
 _catalog_loaded_at: float = -1e9
 
 
+def _normalize_unicode_text(raw: str) -> str:
+    """Apply NFKC compatibility folding and strip invisible control/format chars (e.g. ZWSP)."""
+    nfkc = unicodedata.normalize("NFKC", raw or "")
+    return "".join(
+        ch for ch in nfkc if ch in ("\r", "\n", "\t") or unicodedata.category(ch) not in {"Cc", "Cf"}
+    )
+
+
 def sanitize_app_query(raw: str) -> str:
     """Normalize natural language app names (e.g. 'open my mail app!' -> 'mail')."""
-    text = " ".join((raw or "").strip().split()).strip(" .!?'\"")
+    text = " ".join(_normalize_unicode_text(raw).strip().split()).strip(" .!?'\"")
     changed = True
     while changed and text:
         changed = False
@@ -167,21 +227,33 @@ def sanitize_app_query(raw: str) -> str:
 def is_terminal_app_reference(name: str, app_id: str = "") -> bool:
     """Return True if an app query, catalog name, or AppID refers to a terminal/shell."""
     norm_name = sanitize_app_query(name).lower()
-    if norm_name in TERMINAL_EXACT_NAMES:
+    norm_id = _normalize_unicode_text(app_id).lower()
+    if TERMINAL_NAME_WORD_RE.search(norm_name):
         return True
-    combined = f"{norm_name} {app_id.lower()}"
-    return any(kw in combined for kw in TERMINAL_APP_KEYWORDS)
+    if any(kw in norm_name for kw in TERMINAL_APP_KEYWORDS):
+        return True
+    return any(kw in norm_id for kw in TERMINAL_APPID_KEYWORDS)
 
 
 def is_blocked_security_app_reference(name: str, app_id: str = "") -> bool:
     """Return True if an app query, catalog name, or AppID refers to a blocked admin/security tool."""
-    combined = f"{sanitize_app_query(name).lower()} {app_id.lower()}"
+    norm_name = sanitize_app_query(name).lower()
+    norm_id = _normalize_unicode_text(app_id).lower()
+    if norm_name in BLOCKED_SECURITY_EXACT_NAMES:
+        return True
+    combined = f"{norm_name} {norm_id}"
     return any(kw in combined for kw in BLOCKED_SECURITY_APP_KEYWORDS)
+
+
+def is_password_manager_reference(name: str, app_id: str = "") -> bool:
+    """Return True if an app name, process, or AppID refers to a password manager."""
+    combined = f"{sanitize_app_query(name).lower()} {_normalize_unicode_text(app_id).lower()}"
+    return any(kw in combined for kw in PASSWORD_MANAGER_KEYWORDS)
 
 
 def has_unsafe_launch_syntax(raw: str) -> bool:
     """Reject shell metacharacters, command chaining, and CLI execution flags."""
-    text = (raw or "").strip()
+    text = _normalize_unicode_text(raw).strip()
     if not text or len(text) > 120:
         return True
     if UNSAFE_LAUNCH_CHARS_RE.search(text):
@@ -247,15 +319,20 @@ def enumerate_installed_apps(*, force_refresh: bool = False) -> list[InstalledAp
     return items
 
 
-def resolve_installed_app(
+def _is_non_app_shortcut(app: InstalledApp) -> bool:
+    """Ignore web links and documentation files indexed inside shell:AppsFolder."""
+    aid = app.app_id.strip().lower()
+    if aid.startswith(("http://", "https://")):
+        return True
+    return aid.endswith(NON_APP_DOC_SUFFIXES)
+
+
+def _match_catalog_candidates(
     query: str,
-    catalog: Sequence[InstalledApp],
-    *,
-    block_terminals: bool = True,
+    eligible: Sequence[InstalledApp],
 ) -> InstalledApp | None:
-    """Resolve a user/model app name against installed Windows Start apps using aliases and scoring."""
     clean = sanitize_app_query(query)
-    if not clean or has_unsafe_launch_syntax(clean):
+    if not clean or has_unsafe_launch_syntax(query):
         return None
     low = clean.lower()
 
@@ -267,14 +344,7 @@ def resolve_installed_app(
     if low not in candidates:
         candidates.append(low)
 
-    def _allowed(app: InstalledApp) -> bool:
-        if is_blocked_security_app_reference(app.name, app.app_id):
-            return False
-        return not (block_terminals and is_terminal_app_reference(app.name, app.app_id))
-
-    eligible = [app for app in catalog if _allowed(app)]
-
-    # Try each semantic candidate in priority order: exact > whole-word/prefix > substring
+    # Try each semantic candidate in priority order: exact > whole-word > word-prefix (>=3 chars)
     for cand in candidates:
         cand_low = cand.lower()
         for app in eligible:
@@ -287,12 +357,50 @@ def resolve_installed_app(
             word_matches.sort(key=lambda a: (not a.name.lower().startswith(cand_low), len(a.name)))
             return word_matches[0]
 
-        sub_matches = [app for app in eligible if cand_low in app.name.lower()]
-        if sub_matches:
-            sub_matches.sort(key=lambda a: (not a.name.lower().startswith(cand_low), len(a.name)))
-            return sub_matches[0]
+        if len(cand_low) >= 3:
+            prefix_re = re.compile(rf"\b{re.escape(cand_low)}")
+            prefix_matches = [app for app in eligible if prefix_re.search(app.name.lower())]
+            if prefix_matches:
+                prefix_matches.sort(
+                    key=lambda a: (not a.name.lower().startswith(cand_low), len(a.name))
+                )
+                return prefix_matches[0]
 
     return None
+
+
+def resolve_app_target(
+    query: str,
+    catalog: Sequence[InstalledApp] | None = None,
+) -> InstalledApp | None:
+    """Resolve an app query against the full Start Apps catalog (before policy filtering) for SafetyGuard."""
+    if not query or has_unsafe_launch_syntax(query):
+        return None
+    items = list(catalog) if catalog is not None else enumerate_installed_apps()
+    apps_only = [app for app in items if not _is_non_app_shortcut(app)]
+    return _match_catalog_candidates(query, apps_only)
+
+
+def resolve_installed_app(
+    query: str,
+    catalog: Sequence[InstalledApp],
+    *,
+    block_terminals: bool = True,
+) -> InstalledApp | None:
+    """Resolve a user/model app name against installed Windows Start apps using aliases and scoring."""
+    clean = sanitize_app_query(query)
+    if not clean or has_unsafe_launch_syntax(query):
+        return None
+
+    def _allowed(app: InstalledApp) -> bool:
+        if _is_non_app_shortcut(app):
+            return False
+        if is_blocked_security_app_reference(app.name, app.app_id):
+            return False
+        return not (block_terminals and is_terminal_app_reference(app.name, app.app_id))
+
+    eligible = [app for app in catalog if _allowed(app)]
+    return _match_catalog_candidates(clean, eligible)
 
 
 def _shell_execute_open(target: str) -> bool:
