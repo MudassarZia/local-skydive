@@ -218,31 +218,76 @@ def restore_foreground_window(hwnd: int, timeout_s: float = 0.25) -> bool:
     deadline = time.monotonic() + max(0.02, timeout_s)
     while time.monotonic() < deadline:
         if int(user32.GetForegroundWindow() or 0) == hwnd:
+            time.sleep(0.015)
             return True
         time.sleep(0.01)
-    return int(user32.GetForegroundWindow() or 0) == hwnd
+    if int(user32.GetForegroundWindow() or 0) == hwnd:
+        time.sleep(0.015)
+        return True
+    return False
 
 
-def get_uia_element_name_at_point(px: int, py: int) -> str:
-    """Best-effort UI Automation element name directly beneath physical screen point (px, py)."""
+_UIA_CONTAINER_TYPES = frozenset({50030, 50032, 50033})  # Document, Window, Pane
+
+
+def _create_uia_client(timeout_ms: int = 150):
+    """Create a Windows UIA COM client, preferring IUIAutomation2 with bounded COM timeouts."""
+    import comtypes.client
+
+    global _UIA_MODULE
+    if _UIA_MODULE is None:
+        _UIA_MODULE = comtypes.client.GetModule("UIAutomationCore.dll")
+    uia_mod = _UIA_MODULE
+    if hasattr(uia_mod, "IUIAutomation2"):
+        try:
+            uia2 = comtypes.client.CreateObject(
+                "{e22ad333-b25f-460c-83d0-0581107395c9}",
+                interface=uia_mod.IUIAutomation2,
+            )
+            clamped = max(50, int(timeout_ms))
+            uia2.TransactionTimeout = clamped
+            uia2.ConnectionTimeout = clamped
+            return uia2
+        except Exception:
+            pass
+    return comtypes.client.CreateObject(
+        "{ff48dba4-60ef-4201-aa87-54103eef594e}",
+        interface=uia_mod.IUIAutomation,
+    )
+
+
+def get_uia_element_name_at_point(px: int, py: int, timeout_ms: int = 150) -> str:
+    """Best-effort, timeout-bounded UI Automation element name beneath physical point (px, py)."""
     try:
         import comtypes
-        import comtypes.client
 
         comtypes.CoInitialize()
         try:
-            global _UIA_MODULE
-            if _UIA_MODULE is None:
-                _UIA_MODULE = comtypes.client.GetModule("UIAutomationCore.dll")
-            uia_mod = _UIA_MODULE
-            uia = comtypes.client.CreateObject(
-                "{ff48dba4-60ef-4201-aa87-54103eef594e}",
-                interface=uia_mod.IUIAutomation,
-            )
+            uia = _create_uia_client(timeout_ms=timeout_ms)
             elem = uia.ElementFromPoint(wintypes.POINT(int(px), int(py)))
             if not elem:
                 return ""
-            return str(elem.CurrentName or "").strip()[:120]
+            name = str(elem.CurrentName or "").strip()
+            if name:
+                return name[:120]
+            # Walk up to 2 ancestor controls (e.g. icon/span inside a Button/MenuItem)
+            walker = uia.ControlViewWalker
+            cur = elem
+            for _ in range(2):
+                parent = walker.GetParentElement(cur)
+                if not parent:
+                    break
+                try:
+                    ctype = int(parent.CurrentControlType)
+                except Exception:
+                    ctype = 0
+                if ctype in _UIA_CONTAINER_TYPES:
+                    break
+                pname = str(parent.CurrentName or "").strip()
+                if pname:
+                    return pname[:120]
+                cur = parent
+            return ""
         finally:
             comtypes.CoUninitialize()
     except Exception:
@@ -257,18 +302,10 @@ def _try_collect_uia_elements(
     results: list[dict[str, object]] = []
     try:
         import comtypes
-        import comtypes.client
 
         comtypes.CoInitialize()
         try:
-            global _UIA_MODULE
-            if _UIA_MODULE is None:
-                _UIA_MODULE = comtypes.client.GetModule("UIAutomationCore.dll")
-            uia_mod = _UIA_MODULE
-            uia = comtypes.client.CreateObject(
-                "{ff48dba4-60ef-4201-aa87-54103eef594e}",
-                interface=uia_mod.IUIAutomation,
-            )
+            uia = _create_uia_client(timeout_ms=timeout_ms)
             root = uia.ElementFromHandle(hwnd)
             if not root:
                 return []

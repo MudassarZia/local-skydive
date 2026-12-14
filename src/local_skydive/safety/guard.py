@@ -109,6 +109,20 @@ PASSIVE_ACTION_TYPES: frozenset[ActionType] = frozenset(
     }
 )
 
+# Coordinate-targeted pointer actions whose destination is the window beneath (x, y)
+POINTER_ACTION_TYPES: frozenset[ActionType] = frozenset(
+    {
+        ActionType.CLICK,
+        ActionType.DOUBLE_CLICK,
+        ActionType.RIGHT_CLICK,
+        ActionType.DRAG,
+    }
+)
+
+
+def _has_window_identity(win: WindowContext | None) -> bool:
+    return win is not None and (win.hwnd > 0 or win.pid > 0 or bool(win.process_name.strip()))
+
 
 class SafetyGuard:
     """Synchronous policy evaluator run before EVERY desktop action."""
@@ -128,8 +142,13 @@ class SafetyGuard:
         """Inspect a planned action against hard blocks and confirmation triggers.
 
         When `target_window` (window under start coordinates) and/or `extra_windows`
-        (e.g. drop destination window for DRAG) are provided, ALL windows are evaluated
-        and the strictest verdict wins (BLOCK > CONFIRM > ALLOW).
+        (e.g. drop destination window for DRAG) are provided, ALL affected windows are
+        evaluated and the strictest verdict wins (BLOCK > CONFIRM > ALLOW).
+
+        For coordinate-targeted pointer actions (click/drag/scroll-at-point) where
+        `target_window` is resolved, foreground `window` is still checked for active
+        elevated security/UAC dialogs, while having Local Skydive's own HUD or an
+        unrelated window previously focused does NOT block clicking another benign app.
         """
         if not self.config.enabled:
             return SafetyDecision(verdict=SafetyVerdict.ALLOW, reason="Safety guard disabled")
@@ -137,8 +156,23 @@ class SafetyGuard:
         if action.type in PASSIVE_ACTION_TYPES:
             return SafetyDecision(verdict=SafetyVerdict.ALLOW, reason="Passive non-mutating action")
 
-        windows_to_check: list[WindowContext] = [window]
-        seen_keys = {(window.hwnd, window.pid, window.process_name.lower())}
+        is_coord_pointer = (
+            action.type in POINTER_ACTION_TYPES
+            or (action.type == ActionType.SCROLL and action.x is not None and action.y is not None)
+        )
+        has_resolved_target = is_coord_pointer and _has_window_identity(target_window)
+
+        if has_resolved_target:
+            # Always block if a Windows security / UAC prompt currently holds foreground focus
+            fg_sec = self._check_elevated_security(window)
+            if fg_sec is not None:
+                return fg_sec
+            windows_to_check: list[WindowContext] = []
+            seen_keys: set[tuple[int, int, str]] = set()
+        else:
+            windows_to_check = [window]
+            seen_keys = {(window.hwnd, window.pid, window.process_name.lower())}
+
         candidates: list[WindowContext] = []
         if target_window is not None:
             candidates.append(target_window)
@@ -162,6 +196,27 @@ class SafetyGuard:
             return confirm_decision
         return SafetyDecision(verdict=SafetyVerdict.ALLOW, reason="Passed safety checks")
 
+    def _check_elevated_security(self, window: WindowContext) -> SafetyDecision | None:
+        if not self.config.block_elevated_security_dialogs:
+            return None
+        proc = window.process_name.strip().lower()
+        title = window.title.strip()
+        if proc in BLOCKED_SECURITY_PROCESSES:
+            return SafetyDecision(
+                verdict=SafetyVerdict.BLOCK,
+                rule_id="block_security_process",
+                reason=f"Blocked automating Windows security process ({window.process_name}).",
+            )
+        if window.is_elevated and (
+            not proc or "user account control" in title.lower() or "windows security" in title.lower()
+        ):
+            return SafetyDecision(
+                verdict=SafetyVerdict.BLOCK,
+                rule_id="block_elevated_uac",
+                reason="Blocked automating an elevated administrator or UAC prompt.",
+            )
+        return None
+
     def _evaluate_single_window(
         self,
         action: ActionSpec,
@@ -180,21 +235,9 @@ class SafetyGuard:
             )
 
         # 2. Hard block: elevated Windows security/UAC/credential dialogs
-        if self.config.block_elevated_security_dialogs:
-            if proc in BLOCKED_SECURITY_PROCESSES:
-                return SafetyDecision(
-                    verdict=SafetyVerdict.BLOCK,
-                    rule_id="block_security_process",
-                    reason=f"Blocked automating Windows security process ({window.process_name}).",
-                )
-            if window.is_elevated and (
-                not proc or "user account control" in title.lower() or "windows security" in title.lower()
-            ):
-                return SafetyDecision(
-                    verdict=SafetyVerdict.BLOCK,
-                    rule_id="block_elevated_uac",
-                    reason="Blocked automating an elevated administrator or UAC prompt.",
-                )
+        sec_dec = self._check_elevated_security(window)
+        if sec_dec is not None:
+            return sec_dec
 
         # 3. Hard block: terminal/shell automation when enabled (matches Skydive boundary)
         if self.config.block_terminals and proc in TERMINAL_PROCESSES:
@@ -220,7 +263,7 @@ class SafetyGuard:
         # 5. Interactive confirmation gates for high-stakes operations
         if self.config.confirm_high_stakes:
             # Explicit Shift+Delete or Delete hotkey
-            keys_lower = {k.strip().lower().replace("-", "_") for k in action.keys}
+            keys_lower = {k.strip().lower().replace("-", "_").replace(" ", "_") for k in action.keys}
             if action.type == ActionType.HOTKEY and bool(
                 keys_lower & {"delete", "del", "forward_delete"}
             ):

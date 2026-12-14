@@ -721,3 +721,140 @@ def test_point_element_provider_fallback_triggers_confirm_and_midtask_mode_switc
     orch.run_task("Observe")
     assert acting_events == [True, False]
 
+
+def test_abort_override_seeing_races_and_hud_foreground_click_and_uia_rect_precision() -> None:
+    from local_skydive.safety.guard import SafetyGuard
+
+    cfg = AppConfig()
+    cfg.control.action_gap_ms = 0
+    screen = _FakeScreen(1000, 1000)
+    ctrl = _FakeController()
+    chrome = WindowContext(hwnd=10, pid=50, process_name="chrome.exe", title="Chrome")
+
+    # 1. abort_session during SEEING must settle cleanly in IDLE (never stuck in THINKING!)
+    def slow_win(**_kwargs):
+        time.sleep(0.10)
+        return chrome
+
+    vlm1 = _SequenceVLM(['{"actions":[{"type":"click","x":500,"y":500}],"status":"done"}'])
+    orch = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm1,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        window_provider=slow_win,
+    )
+    threading.Timer(0.03, lambda: orch.abort_session("Esc x2")).start()
+    orch.run_task("Click Chrome")
+    assert orch.state == SessionState.IDLE
+    assert ctrl.events == []
+
+    # 2. Override during SEEING must never flip back to THINKING or lose its specific reason
+    states_seen: list[tuple[SessionState, str]] = []
+    vlm2 = _SequenceVLM(['{"actions":[{"type":"click","x":500,"y":500}],"status":"done"}'])
+    orch2 = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm2,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        window_provider=slow_win,
+        callbacks=OrchestratorCallbacks(on_state_changed=lambda s, d: states_seen.append((s, d))),
+    )
+    threading.Timer(0.03, lambda: orch2.trigger_human_override("Physical mouse takeover")).start()
+    orch2.run_task("Click Chrome")
+    assert orch2.state == SessionState.PAUSED_USER_OVERRIDE
+    assert orch2.has_paused_task is True
+    assert [s for s, _ in states_seen] == [SessionState.SEEING, SessionState.PAUSED_USER_OVERRIDE]
+    assert states_seen[-1][1] == "Paused: Physical mouse takeover"
+
+    # 3. Override firing right as VLM returns must suppress post-override annotations & speech
+    spoken: list[str] = []
+    drawn = []
+
+    class _RaceVLM:
+        def complete_streaming(self, _messages, *, cancel_event=None, **kwargs):
+            orch3.trigger_human_override("Physical keyboard takeover")
+            return VLMResult(
+                content='{"speech":"Should not speak","annotations":[{"kind":"circle","x":500,"y":500}],"actions":[{"type":"click","x":500,"y":500}],"status":"done"}',
+                reasoning="",
+                metrics=InferenceMetrics(10.0, 20.0, 10, 100.0),
+                cancelled=False,
+            )
+
+    orch3 = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=_RaceVLM(),  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        window_provider=lambda **_: chrome,
+        callbacks=OrchestratorCallbacks(
+            on_speech=spoken.append,
+            on_annotations=lambda a, _m: drawn.extend(a),
+        ),
+    )
+    orch3.run_task("Click Chrome")
+    assert spoken == []
+    assert drawn == []
+    assert ctrl.events == []
+    assert orch3.state == SessionState.PAUSED_USER_OVERRIDE
+
+    # 4. trigger_human_override while in ERROR or IDLE must not show bogus PAUSED_USER_OVERRIDE
+    orch4 = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=_SequenceVLM([]),  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        window_provider=lambda **_: chrome,
+    )
+    orch4._set_state(SessionState.ERROR, "server failed")
+    orch4.trigger_human_override("mouse")
+    assert orch4.state == SessionState.ERROR
+    assert orch4.has_paused_task is False
+
+    # 5. Mid-action override records "Interrupted during ..." instead of claiming completion
+    class _InterruptCtrl(_FakeController):
+        def click(self, px, py, mapper, button="left", clicks=1):
+            orch5.trigger_human_override("Grabbed mouse mid-click")
+
+    vlm5 = _SequenceVLM(['{"actions":[{"type":"click","x":300,"y":300,"target_description":"Search Field"}],"status":"done"}'])
+    orch5 = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm5,  # type: ignore[arg-type]
+        controller=_InterruptCtrl(),  # type: ignore[arg-type]
+        window_provider=lambda **_: chrome,
+    )
+    orch5.run_task("Click search field")
+    assert orch5.state == SessionState.PAUSED_USER_OVERRIDE
+    assert orch5._paused_task is not None
+    assert any("Interrupted during click@(300,300)" in h for h in orch5._paused_task.history)
+
+    # 6. Typing in HUD (own_pid foreground) + clicking Chrome works, AND rect-bearing neighbor
+    # ("Delete" outside click point) does not shadow point_element_provider ("Cancel")
+    own_pid = 7777
+    own_hud = WindowContext(hwnd=1, pid=own_pid, process_name="python.exe", title="Local Skydive")
+    chrome_with_neighbor = WindowContext(
+        hwnd=10,
+        pid=50,
+        process_name="chrome.exe",
+        title="Chrome",
+        ui_elements=[{"name": "Delete", "cx": 550, "cy": 500, "rect": (530, 485, 580, 515)}],
+    )
+    ctrl6 = _FakeController()
+    point_probes: list[tuple[int, int]] = []
+    vlm6 = _SequenceVLM(['{"actions":[{"type":"click","x":510,"y":500,"target_description":"Cancel"}],"status":"done"}'])
+    orch6 = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm6,  # type: ignore[arg-type]
+        controller=ctrl6,  # type: ignore[arg-type]
+        safety_guard=SafetyGuard(cfg.safety, own_pid=own_pid),
+        window_provider=lambda **kw: chrome_with_neighbor if kw.get("include_uia") else own_hud,
+        point_window_provider=lambda _x, _y: chrome_with_neighbor,
+        point_element_provider=lambda x, y: (point_probes.append((x, y)), "Cancel")[1],
+    )
+    orch6.run_task("Click Cancel")
+    assert len(point_probes) == 1
+    assert len(ctrl6.events) == 1
+    assert orch6.state == SessionState.IDLE
+

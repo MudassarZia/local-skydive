@@ -55,6 +55,7 @@ class LocalVoiceListener:
     def set_muted(self, muted: bool) -> None:
         if muted:
             self._muted.set()
+            self._drain_queue(self._audio_queue)
         else:
             self._muted.clear()
 
@@ -141,6 +142,15 @@ class LocalVoiceListener:
         noise_floor = self.config.vad_energy_threshold * 0.5
 
         while self._running.is_set():
+            if self._muted.is_set():
+                if in_speech or onset_buf or speech_buf or pre_roll:
+                    speech_buf.clear()
+                    onset_buf.clear()
+                    pre_roll.clear()
+                    in_speech = False
+                    silence_start = None
+                time.sleep(0.05)
+                continue
             try:
                 chunk = self._audio_queue.get(timeout=0.1)
             except queue.Empty:
@@ -188,8 +198,8 @@ class LocalVoiceListener:
                     if silence_start is None:
                         silence_start = now
                     elif (now - silence_start) >= self.config.silence_duration_s:
-                        dur = now - speech_start_ts
-                        if dur >= self.config.min_speech_duration_s and speech_buf:
+                        voiced_dur = max(0.0, silence_start - speech_start_ts)
+                        if voiced_dur >= self.config.min_speech_duration_s and speech_buf:
                             audio = np.concatenate(speech_buf)
                             # Cap utterance length to 20s to prevent runaway memory
                             max_samples = sr * 20
@@ -227,6 +237,8 @@ class LocalVoiceListener:
                 continue
 
             try:
+                if not self._running.is_set():
+                    break
                 model = self._load_whisper()
                 segments, _info = model.transcribe(
                     audio,
@@ -235,6 +247,8 @@ class LocalVoiceListener:
                     vad_filter=True,
                     condition_on_previous_text=False,
                 )
+                if not self._running.is_set():
+                    break
                 text = " ".join(seg.text.strip() for seg in segments).strip()
                 # Filter common whisper silence hallucinations
                 if text and text.lower() not in {"thank you.", "thanks for watching.", "you", "."}:

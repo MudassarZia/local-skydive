@@ -103,6 +103,8 @@ class LocalVoiceSpeaker:
             self._thread.join(timeout=2.0)
         self._thread = None
         self._speaking_flag = False
+        self._last_speaking_ts = -10.0
+        self._active_engine = "none"
 
     def _try_init_kokoro(self):
         """Initialize optional `kokoro-onnx` engine if package AND model/voices assets exist."""
@@ -169,6 +171,12 @@ class LocalVoiceSpeaker:
                 with sd.OutputStream(samplerate=sr, channels=1, dtype="float32") as stream:
                     for offset in range(0, pcm.size, chunk_samples):
                         if self._stop_event.is_set() or self._purge_event.is_set():
+                            abort_fn = getattr(stream, "abort", None)
+                            if callable(abort_fn):
+                                try:
+                                    abort_fn()
+                                except Exception:
+                                    pass
                             break
                         block = pcm[offset : offset + chunk_samples]
                         stream.write(block)

@@ -182,15 +182,15 @@ def _pick_screen_mapping(
     return min(screens, key=_dist_sq)
 
 
-def physical_to_logical_point(
+def physical_to_logical_with_screen(
     px: float,
     py: float,
     physical_desktop: ScreenRegion,
     logical_desktop: ScreenRegion,
     *,
     screens: Sequence[ScreenMapping] | None = None,
-) -> tuple[float, float]:
-    """Map physical Win32 desktop pixels into Qt logical coordinates with per-screen mixed-DPI support."""
+) -> tuple[float, float, ScreenRegion]:
+    """Map physical Win32 desktop pixels to Qt logical coordinates AND return that screen's logical bounds."""
     active_screens: Sequence[ScreenMapping] | None = screens
     if active_screens is None:
         live = get_qt_screen_mappings()
@@ -207,10 +207,29 @@ def physical_to_logical_point(
         sy = chosen.logical.height / max(1, chosen.physical.height)
         lx = chosen.logical.left + (px - chosen.physical.left) * sx
         ly = chosen.logical.top + (py - chosen.physical.top) * sy
-        return float(lx), float(ly)
+        return float(lx), float(ly), chosen.logical
 
     sx = logical_desktop.width / max(1, physical_desktop.width)
     sy = logical_desktop.height / max(1, physical_desktop.height)
     lx = logical_desktop.left + (px - physical_desktop.left) * sx
     ly = logical_desktop.top + (py - physical_desktop.top) * sy
-    return float(lx), float(ly)
+    return float(lx), float(ly), logical_desktop
+
+
+def physical_to_logical_point(
+    px: float,
+    py: float,
+    physical_desktop: ScreenRegion,
+    logical_desktop: ScreenRegion,
+    *,
+    screens: Sequence[ScreenMapping] | None = None,
+) -> tuple[float, float]:
+    """Map physical Win32 desktop pixels into Qt logical coordinates with per-screen mixed-DPI support."""
+    lx, ly, _ = physical_to_logical_with_screen(
+        px,
+        py,
+        physical_desktop,
+        logical_desktop,
+        screens=screens,
+    )
+    return lx, ly

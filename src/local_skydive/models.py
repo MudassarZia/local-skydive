@@ -89,10 +89,31 @@ class ActionSpec(BaseModel):
     @field_validator("keys", mode="before")
     @classmethod
     def _normalize_keys(cls, v: object) -> list[str]:
+        def _split_chord(raw: str) -> list[str]:
+            if raw == " ":
+                return [" "]
+            s = raw.strip()
+            if not s:
+                return []
+            if s == "+":
+                return ["+"]
+            if "+" not in s:
+                return [s]
+            # Handle trailing '++' (e.g. "ctrl++" -> ["ctrl", "+"])
+            trailing_plus = s.endswith("++")
+            core = s[:-1] if trailing_plus else s
+            parts = [p.strip() for p in core.split("+") if p.strip()]
+            if trailing_plus:
+                parts.append("+")
+            return parts
+
         if isinstance(v, str):
-            return [k.strip() for k in v.split("+") if k.strip()]
+            return _split_chord(v)
         if isinstance(v, list):
-            return [str(k).strip() for k in v if str(k).strip()]
+            out: list[str] = []
+            for item in v:
+                out.extend(_split_chord(str(item)))
+            return out
         return []
 
 

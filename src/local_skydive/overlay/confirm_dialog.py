@@ -14,7 +14,7 @@ from local_skydive.models import ScreenRegion
 from local_skydive.overlay.win32_window import (
     ScreenMapping,
     exclude_window_from_capture,
-    physical_to_logical_point,
+    physical_to_logical_with_screen,
 )
 
 
@@ -152,9 +152,9 @@ class ConfirmationCard(QWidget):
         self._reason.setText(req.decision.reason)
         self.adjustSize()
 
-        # Position right near the target in Qt logical coordinates without going off-screen
+        # Position right near the target in Qt logical coordinates, clamped inside the target monitor
         w, h = self.width(), self.height()
-        lx, ly = physical_to_logical_point(
+        lx, ly, bounds = physical_to_logical_with_screen(
             req.screen_x,
             req.screen_y,
             self._desktop,
@@ -162,12 +162,12 @@ class ConfirmationCard(QWidget):
             screens=self._screen_mappings,
         )
         px = max(
-            self._logical_desktop.left + 20,
-            min(self._logical_desktop.right - w - 20, round(lx) - w // 2),
+            bounds.left + 20,
+            min(bounds.right - w - 20, round(lx) - w // 2),
         )
         py = round(ly) + 36
-        if py + h > self._logical_desktop.bottom - 90:
-            py = max(self._logical_desktop.top + 20, round(ly) - h - 36)
+        if py + h > bounds.bottom - 90:
+            py = max(bounds.top + 20, min(bounds.bottom - h - 20, round(ly) - h - 36))
         self.move(int(px), int(py))
         self.show()
         self.raise_()

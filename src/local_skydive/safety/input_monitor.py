@@ -244,6 +244,8 @@ class GlobalInputMonitor:
             if exstyle & WS_EX_TRANSPARENT:
                 return False
             root = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
+            if root != hwnd and (int(_get_window_long_ptr(root, GWL_EXSTYLE)) & WS_EX_TRANSPARENT):
+                return False
             pid = wintypes.DWORD(0)
             user32.GetWindowThreadProcessId(root, ctypes.byref(pid))
             return int(pid.value) == self._own_pid
@@ -267,9 +269,9 @@ class GlobalInputMonitor:
     def arm_ai_acting(self) -> None:
         """Start watching for physical human takeover while AI is acting."""
         pt = wintypes.POINT()
-        user32.GetCursorPos(ctypes.byref(pt))
+        pos = (int(pt.x), int(pt.y)) if user32.GetCursorPos(ctypes.byref(pt)) else None
         with self._lock:
-            self.logic.arm_override_watch((int(pt.x), int(pt.y)))
+            self.logic.arm_override_watch(pos)
 
     def disarm_ai_acting(self) -> None:
         """Stop triggering mouse-override alerts when AI is idle."""

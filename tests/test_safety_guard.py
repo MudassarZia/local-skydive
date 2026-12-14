@@ -143,3 +143,34 @@ def test_extra_windows_drag_drop_and_uia_element_name_and_hotkey_aliases() -> No
     d_alias = guard.evaluate(ActionSpec(type=ActionType.HOTKEY, keys=["shift", "forward-delete"]), notepad)
     assert d_alias.verdict == SafetyVerdict.CONFIRM
     assert d_alias.rule_id == "confirm_delete_hotkey"
+
+    d_space_alias = guard.evaluate(ActionSpec(type=ActionType.HOTKEY, keys=["forward delete"]), notepad)
+    assert d_space_alias.verdict == SafetyVerdict.CONFIRM
+    assert d_space_alias.rule_id == "confirm_delete_hotkey"
+
+
+def test_hud_foreground_allows_clicking_other_app_while_blocking_self_and_uac() -> None:
+    guard = SafetyGuard(SafetyConfig(), own_pid=4242)
+    own_hud = WindowContext(hwnd=20, pid=4242, process_name="python.exe", title="Local Skydive")
+    chrome = WindowContext(hwnd=10, pid=500, process_name="chrome.exe", title="Chrome")
+    uac = WindowContext(hwnd=99, pid=700, process_name="consent.exe", title="User Account Control", is_elevated=True)
+
+    # After typing a task in the HUD, HUD holds foreground, but clicking Chrome targets Chrome -> ALLOW!
+    click_chrome = ActionSpec(type=ActionType.CLICK, x=500, y=500, target_description="Search box")
+    assert guard.evaluate(click_chrome, own_hud, target_window=chrome).verdict == SafetyVerdict.ALLOW
+
+    # Clicking our own HUD while HUD is foreground is STILL hard-blocked!
+    d_self_click = guard.evaluate(click_chrome, own_hud, target_window=own_hud)
+    assert d_self_click.verdict == SafetyVerdict.BLOCK
+    assert d_self_click.rule_id == "block_self_modification"
+
+    # Typing or sending hotkeys while our own HUD is foreground targets the HUD -> STILL hard-blocked!
+    type_act = ActionSpec(type=ActionType.TYPE_TEXT, text="hello")
+    d_self_type = guard.evaluate(type_act, own_hud)
+    assert d_self_type.verdict == SafetyVerdict.BLOCK
+    assert d_self_type.rule_id == "block_self_modification"
+
+    # Even if clicking Chrome coordinates, an active UAC foreground dialog MUST still block!
+    d_uac = guard.evaluate(click_chrome, uac, target_window=chrome)
+    assert d_uac.verdict == SafetyVerdict.BLOCK
+    assert d_uac.rule_id == "block_security_process"

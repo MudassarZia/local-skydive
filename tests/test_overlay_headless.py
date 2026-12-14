@@ -247,3 +247,139 @@ def test_restore_foreground_window_recovers_focus_after_confirmation_card() -> N
         confirm.close()
         target.close()
         app.processEvents()
+
+
+def test_mixed_dpi_confirm_card_and_hud_stay_within_monitor_bounds_and_voice_confirm_hides_before_act() -> None:
+    import json
+    import threading
+    import time
+
+    from PySide6.QtCore import QTimer
+
+    from local_skydive.backend.vlm_client import InferenceMetrics, VLMResult
+
+    class _OneShotVLM:
+        def __init__(self, content: str) -> None:
+            self._content = content
+
+        def complete_streaming(self, _messages, *, cancel_event=None, **kwargs):
+            return VLMResult(
+                content=self._content,
+                reasoning="",
+                metrics=InferenceMetrics(10.0, 20.0, 10, 100.0),
+                cancelled=False,
+            )
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "windows")
+    app = QApplication.instance() or QApplication(sys.argv)
+
+    # Monitor 1: 4K @ 150% -> logical 2560x1440; Monitor 2: 1080p @ 100% -> logical 1920x1080 (shorter!)
+    m1 = ScreenMapping(
+        physical=ScreenRegion(left=0, top=0, width=3840, height=2160),
+        logical=ScreenRegion(left=0, top=0, width=2560, height=1440),
+        dpr=1.5,
+    )
+    m2 = ScreenMapping(
+        physical=ScreenRegion(left=3840, top=0, width=1920, height=1080),
+        logical=ScreenRegion(left=2560, top=0, width=1920, height=1080),
+        dpr=1.0,
+    )
+    phys_all = ScreenRegion(left=0, top=0, width=5760, height=2160)
+    logi_all = ScreenRegion(left=0, top=0, width=4480, height=1440)
+
+    confirm = ConfirmationCard(
+        phys_all,
+        PRESET_THEMES["High Contrast Light"],
+        logical_desktop=logi_all,
+        screen_mappings=[m1, m2],
+    )
+    hud = SkydiveHudPill(
+        AppConfig(theme=PRESET_THEMES["High Contrast Light"]),
+        phys_all,
+        logical_desktop=logi_all,
+        screen_mappings=[m1, m2],
+    )
+    try:
+        # Near bottom of shorter Monitor 2 (y=1020): card must clamp inside Monitor 2 (<= 1080), NOT dead zone!
+        confirm.show_request(
+            ConfirmationRequest(
+                action=ActionSpec(type=ActionType.CLICK, x=900, y=950, target_description="Send"),
+                decision=SafetyDecision(verdict=SafetyVerdict.CONFIRM, reason="Send message"),
+                screen_x=4800,
+                screen_y=1020,
+            )
+        )
+        app.processEvents()
+        assert confirm.x() >= m2.logical.left
+        assert confirm.x() + confirm.width() <= m2.logical.right
+        assert confirm.y() >= m2.logical.top
+        assert confirm.y() + confirm.height() <= m2.logical.bottom
+
+        # HUD pill must center cleanly inside primary Monitor 1 (not straddling bezel at x=2560)
+        assert hud.x() >= m1.logical.left
+        assert hud.x() + hud.width() <= m1.logical.right
+        assert hud.y() + hud.height() <= m1.logical.bottom
+    finally:
+        confirm.close()
+        hud.close()
+        app.processEvents()
+
+    # Voice-approved ConfirmationCard MUST finish hiding on GUI thread BEFORE approved action executes!
+    cfg = AppConfig()
+    cfg.voice.enabled = False
+    cfg.voice.tts_enabled = False
+    cfg.control.action_gap_ms = 0
+    skydive_app = LocalSkydiveApp(cfg, launch_server=False, persist_prefs=False)
+    card_visible_when_acted: list[bool] = []
+    try:
+        skydive_app.orchestrator._window_provider = lambda **_: type(
+            "W",
+            (),
+            {
+                "hwnd": 0,
+                "title": "Chrome",
+                "process_name": "chrome.exe",
+                "pid": 999999,
+                "is_elevated": False,
+                "rect": (0, 0, 1000, 1000),
+                "ui_elements": [],
+            },
+        )()
+        skydive_app.orchestrator.controller.type_text = lambda _t, press_enter=False: (  # type: ignore[method-assign]
+            card_visible_when_acted.append(skydive_app.confirm_card.isVisible())
+        )
+        skydive_app.orchestrator.vlm = _OneShotVLM(  # type: ignore[assignment]
+            json.dumps(
+                {
+                    "actions": [
+                        {
+                            "type": "type_text",
+                            "text": "hello",
+                            "risk_hint": "high",
+                            "target_description": "Send message",
+                        }
+                    ],
+                    "status": "done",
+                }
+            )
+        )
+        skydive_app.orchestrator.start()
+
+        def _approve_voice() -> None:
+            for _ in range(50):
+                if skydive_app.orchestrator._waiting_confirm and skydive_app.confirm_card.isVisible():
+                    skydive_app.orchestrator.submit_user_input("yes", source="voice")
+                    return
+                time.sleep(0.02)
+
+        threading.Thread(target=_approve_voice, daemon=True).start()
+        skydive_app.orchestrator.submit_user_input("Send hello", source="voice")
+        QTimer.singleShot(1200, skydive_app.qt_app.quit)
+        skydive_app.qt_app.exec()
+        assert card_visible_when_acted == [False]
+    finally:
+        skydive_app.orchestrator.stop()
+        skydive_app.confirm_card.close()
+        skydive_app.hud.close()
+        skydive_app.canvas.close()
+        skydive_app.qt_app.processEvents()

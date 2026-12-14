@@ -129,6 +129,8 @@ def test_tts_initial_last_speaking_ts_and_kokoro_backend_with_barge_in_and_sapi_
             return np.zeros(24000, dtype=np.float32), 24000
 
     class _FakeOutputStream:
+        aborted = False
+
         def __init__(self, **kwargs: object) -> None:
             pass
 
@@ -137,6 +139,9 @@ def test_tts_initial_last_speaking_ts_and_kokoro_backend_with_barge_in_and_sapi_
 
         def __exit__(self, *exc: object) -> None:
             return None
+
+        def abort(self) -> None:
+            _FakeOutputStream.aborted = True
 
         def write(self, block: np.ndarray) -> None:
             written_chunks.append(int(block.size))
@@ -165,9 +170,64 @@ def test_tts_initial_last_speaking_ts_and_kokoro_backend_with_barge_in_and_sapi_
             time.sleep(0.01)
         assert spk_kokoro.active_engine == "kokoro"
         assert created_texts == ["Hello from Kokoro neural TTS"]
-        # Barge-in cancellation must stop playback early (well before all ~34 chunks)
+        # Barge-in cancellation must stop playback early and abort buffered output immediately
         spk_kokoro.cancel_current()
         time.sleep(0.08)
         assert len(written_chunks) < 20
+        assert _FakeOutputStream.aborted is True
     finally:
         spk_kokoro.stop()
+        assert spk_kokoro.is_speaking is False
+        assert spk_kokoro.active_engine == "none"
+
+
+def test_vad_enforces_min_voiced_duration_and_stop_suppresses_stale_transcript() -> None:
+    cfg = VoiceConfig(
+        enabled=True,
+        sample_rate=16000,
+        vad_energy_threshold=0.02,
+        vad_onset_frames=3,
+        silence_duration_s=0.22,
+        min_speech_duration_s=0.20,
+        tts_echo_guard=False,
+    )
+    transcripts: list[str] = []
+    listener = LocalVoiceListener(config=cfg, on_transcript=transcripts.append)
+
+    block = int(cfg.sample_rate * 0.03)
+    quiet = np.zeros(block, dtype=np.float32)
+    loud = np.full(block, 0.2, dtype=np.float32)
+
+    listener._running.set()
+    listener._vad_thread = threading.Thread(target=listener._vad_loop, daemon=True)
+    listener._vad_thread.start()
+    try:
+        # 3 voiced frames (~90ms < min_speech_duration_s=200ms) + 260ms silence must NOT emit an utterance!
+        for _ in range(3):
+            listener._audio_queue.put(loud)
+            time.sleep(0.02)
+        for _ in range(10):
+            listener._audio_queue.put(quiet)
+            time.sleep(0.03)
+        assert listener._utterance_queue.empty() is True
+    finally:
+        listener.stop()
+
+    # Calling stop() mid-transcription must NOT invoke on_transcript after stop completes
+    class _SlowSeg:
+        text = "stale transcript"
+
+    class _SlowWhisper:
+        def transcribe(self, audio, **kwargs):
+            time.sleep(0.15)
+            return [_SlowSeg()], None
+
+    listener2 = LocalVoiceListener(config=cfg, on_transcript=transcripts.append)
+    listener2._whisper_model = _SlowWhisper()
+    listener2._running.set()
+    listener2._stt_thread = threading.Thread(target=listener2._stt_loop, daemon=True)
+    listener2._stt_thread.start()
+    listener2._utterance_queue.put(np.zeros(4800, dtype=np.float32))
+    time.sleep(0.03)
+    listener2.stop()
+    assert transcripts == []

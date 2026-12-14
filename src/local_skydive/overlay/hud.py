@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
@@ -19,8 +21,9 @@ from PySide6.QtWidgets import (
 )
 
 from local_skydive.config import PRESET_THEMES, AppConfig, ThemeConfig
+from local_skydive.control.window_info import restore_foreground_window
 from local_skydive.models import InteractionMode, ScreenRegion, SessionState
-from local_skydive.overlay.win32_window import exclude_window_from_capture
+from local_skydive.overlay.win32_window import ScreenMapping, exclude_window_from_capture
 
 
 class SkydiveHudPill(QWidget):
@@ -44,6 +47,7 @@ class SkydiveHudPill(QWidget):
         config: AppConfig,
         desktop: ScreenRegion,
         logical_desktop: ScreenRegion | None = None,
+        screen_mappings: Sequence[ScreenMapping] | None = None,
     ) -> None:
         super().__init__(
             None,
@@ -55,6 +59,8 @@ class SkydiveHudPill(QWidget):
         self._config = config
         self._desktop = desktop
         self._logical_desktop = logical_desktop or desktop
+        self._screen_mappings = list(screen_mappings) if screen_mappings else []
+        self._anchor_desktop = self._pick_primary_logical_screen()
         self._drag_pos: QPoint | None = None
         self._excluded = False
         self._mic_active = config.voice.enabled
@@ -260,13 +266,33 @@ class SkydiveHudPill(QWidget):
             exclude_window_from_capture(int(self.winId()))
             self._excluded = True
 
+    def _pick_primary_logical_screen(self) -> ScreenRegion:
+        """Choose the primary monitor's logical rect so the HUD never straddles bezels or dead zones."""
+        if not self._screen_mappings:
+            return self._logical_desktop
+        for m in self._screen_mappings:
+            if m.physical.left <= 0 < m.physical.right and m.physical.top <= 0 < m.physical.bottom:
+                return m.logical
+        return self._screen_mappings[0].logical
+
+    def _screen_bounds_for_current_pos(self) -> ScreenRegion:
+        if not self._screen_mappings:
+            return self._logical_desktop
+        cx = self.x() + self.width() // 2
+        cy = self.y() + self.height() // 2
+        for m in self._screen_mappings:
+            if m.logical.left <= cx < m.logical.right and m.logical.top <= cy < m.logical.bottom:
+                return m.logical
+        return self._anchor_desktop
+
     def _reposition_bottom_center(self) -> None:
         self.adjustSize()
-        x = self._logical_desktop.left + (self._logical_desktop.width - self.width()) // 2
-        y = self._logical_desktop.bottom - self.height() - 62
+        bounds = self._anchor_desktop
+        x = bounds.left + (bounds.width - self.width()) // 2
+        y = bounds.bottom - self.height() - 62
         self.move(
-            max(self._logical_desktop.left + 12, x),
-            max(self._logical_desktop.top + 12, y),
+            max(bounds.left + 12, x),
+            max(bounds.top + 12, y),
         )
 
     def set_mode(self, mode: InteractionMode) -> None:
@@ -296,6 +322,7 @@ class SkydiveHudPill(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
+        restore_foreground_window(int(self.winId()), timeout_s=0.15)
         self._input.setFocus()
         self._input.selectAll()
 
@@ -395,6 +422,12 @@ class SkydiveHudPill(QWidget):
                 padding: 4px 8px;
                 font-size: 11px;
             }}
+            QPushButton#ghostBtn:checked {{
+                background-color: {theme.surface_bg};
+                color: {theme.hud_text};
+                border-color: {theme.accent};
+                font-weight: 600;
+            }}
             QCheckBox {{
                 color: {theme.hud_text};
                 font-size: 11px;
@@ -464,16 +497,17 @@ class SkydiveHudPill(QWidget):
 
     def _toggle_drawer(self, expanded: bool) -> None:
         # Keep the bottom edge anchored so expanding the Settings drawer never pushes off-screen
+        bounds = self._screen_bounds_for_current_pos()
         old_bottom = self.y() + self.height()
         self._drawer.setVisible(expanded)
         self.adjustSize()
         new_y = max(
-            self._logical_desktop.top + 12,
-            min(self._logical_desktop.bottom - self.height() - 12, old_bottom - self.height()),
+            bounds.top + 12,
+            min(bounds.bottom - self.height() - 12, old_bottom - self.height()),
         )
         new_x = max(
-            self._logical_desktop.left + 12,
-            min(self._logical_desktop.right - self.width() - 12, self.x()),
+            bounds.left + 12,
+            min(bounds.right - self.width() - 12, self.x()),
         )
         self.move(new_x, new_y)
 

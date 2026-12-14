@@ -5,7 +5,7 @@ from __future__ import annotations
 import sys
 import threading
 
-from PySide6.QtCore import QObject, QTimer, Signal
+from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from local_skydive.agent.orchestrator import (
@@ -61,6 +61,7 @@ class LocalSkydiveApp:
         self._shutting_down = False
         self._switch_lock = threading.Lock()
         self._vram_poll_inflight = threading.Event()
+        self._confirm_closed_event = threading.Event()
         self._last_vram: tuple[int, int] | None = None
 
         enable_per_monitor_dpi_awareness()
@@ -91,6 +92,7 @@ class LocalSkydiveApp:
             config,
             self.screen.virtual_desktop,
             logical_desktop=self._logical_desktop,
+            screen_mappings=self._screen_mappings,
         )
 
         callbacks = OrchestratorCallbacks(
@@ -101,7 +103,7 @@ class LocalSkydiveApp:
             on_log=lambda msg: self.bridge.log_received.emit(msg),
             on_metrics=lambda met: self.bridge.metrics_received.emit(met),
             on_confirmation_request=lambda req: self.bridge.confirmation_requested.emit(req),
-            on_confirmation_closed=lambda: self.bridge.confirmation_closed.emit(),
+            on_confirmation_closed=self._on_confirmation_closed,
             on_ai_acting_changed=self._on_ai_acting_changed,
             on_cursor_step=lambda x, y: self.bridge.cursor_moved.emit(x, y),
         )
@@ -141,7 +143,7 @@ class LocalSkydiveApp:
         self.bridge.log_received.connect(self.hud.append_log)
         self.bridge.metrics_received.connect(self._handle_metrics)
         self.bridge.confirmation_requested.connect(self.confirm_card.show_request)
-        self.bridge.confirmation_closed.connect(self.confirm_card.hide)
+        self.bridge.confirmation_closed.connect(self._handle_confirmation_closed)
         self.bridge.audio_level_changed.connect(self.hud.set_audio_level)
         self.bridge.vram_updated.connect(self._on_vram_updated)
         self.bridge.cursor_moved.connect(self.canvas.update_ghost_cursor)
@@ -161,6 +163,17 @@ class LocalSkydiveApp:
         self.hud.custom_instructions_changed.connect(self._handle_custom_instructions_changed)
         self.hud.clear_overlay_clicked.connect(self._handle_clear_session)
         self.hud.quit_clicked.connect(self.shutdown)
+
+    def _on_confirmation_closed(self) -> None:
+        """Hide ConfirmationCard on GUI thread and wait briefly so approved actions never race it."""
+        self._confirm_closed_event.clear()
+        self.bridge.confirmation_closed.emit()
+        if QThread.currentThread() != self.qt_app.thread():
+            self._confirm_closed_event.wait(timeout=0.2)
+
+    def _handle_confirmation_closed(self) -> None:
+        self.confirm_card.hide()
+        self._confirm_closed_event.set()
 
     def _on_speech(self, text: str) -> None:
         self.bridge.log_received.emit(f"Skydive: {text}")
@@ -252,10 +265,12 @@ class LocalSkydiveApp:
                     self.config.voice.enabled = False
                     self.voice_listener.set_muted(True)
                     self.hud.set_mic_active(False)
+                    self.hud.set_audio_level(0.0)
                     return
             self.voice_listener.set_muted(False)
         else:
             self.voice_listener.set_muted(True)
+            self.hud.set_audio_level(0.0)
 
     def _handle_speed_changed(self, speed: float) -> None:
         self.config.control.pointer_speed = speed

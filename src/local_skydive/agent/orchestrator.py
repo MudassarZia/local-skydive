@@ -71,6 +71,7 @@ def _find_uia_element_name(ui_elements: list[dict[str, object]], px: int, py: in
         return ""
     best_rect_name = ""
     best_rect_area: int | None = None
+    no_rect_elements: list[dict[str, object]] = []
     for el in ui_elements:
         name = str(el.get("name", "") or "").strip()
         if not name:
@@ -85,18 +86,23 @@ def _find_uia_element_name(ui_elements: list[dict[str, object]], px: int, py: in
                     int(rect[3]),
                 )
             except (TypeError, ValueError):
+                no_rect_elements.append(el)
                 continue
             if left <= px <= right and top <= py <= bottom:
                 area = max(1, (right - left) * (bottom - top))
                 if best_rect_area is None or area < best_rect_area:
                     best_rect_area = area
                     best_rect_name = name
+        else:
+            no_rect_elements.append(el)
     if best_rect_name:
         return best_rect_name
 
+    # Only use center-point proximity fallback for elements lacking an explicit bounding rect,
+    # so clicking near (but outside) a neighboring rect-bearing button never shadows ElementFromPoint.
     best_dist = 48.0
     best_name = ""
-    for el in ui_elements:
+    for el in no_rect_elements:
         name = str(el.get("name", "") or "").strip()
         if not name or "cx" not in el or "cy" not in el:
             continue
@@ -174,6 +180,7 @@ class SkydiveOrchestrator:
         self._pending_redirect: str | None = None
         self._active_task: _PausedTask | None = None
         self._paused_task: _PausedTask | None = None
+        self._override_reason: str = ""
         self._resume_pending: bool = False
         self._session_memory: list[str] = []
         self._confirm_event = threading.Event()
@@ -330,16 +337,21 @@ class SkydiveOrchestrator:
     def trigger_human_override(self, reason: str = "User took control") -> None:
         """Immediately pause execution when physical user mouse/keyboard input is detected."""
         with self._state_lock:
-            if self._state in {SessionState.IDLE, SessionState.PAUSED_USER_OVERRIDE}:
+            if self._active_task is None or self._state not in {
+                SessionState.SEEING,
+                SessionState.THINKING,
+                SessionState.ACTING,
+                SessionState.WAITING_CONFIRMATION,
+            }:
                 return
             self._override_event.set()
-            if self._active_task is not None:
-                self._paused_task = _PausedTask(
-                    goal=self._active_task.goal,
-                    history=list(self._active_task.history),
-                    step_offset=self._active_task.step_offset,
-                    source=self._active_task.source,
-                )
+            self._override_reason = reason
+            self._paused_task = _PausedTask(
+                goal=self._active_task.goal,
+                history=list(self._active_task.history),
+                step_offset=self._active_task.step_offset,
+                source=self._active_task.source,
+            )
             if self._waiting_confirm:
                 self._confirm_approved = False
                 self._confirm_event.set()
@@ -397,6 +409,20 @@ class SkydiveOrchestrator:
             self._state = state
         if self.callbacks.on_state_changed:
             self.callbacks.on_state_changed(state, detail)
+
+    def _set_running_state(self, state: SessionState, detail: str = "") -> bool:
+        """Transition to an active running state atomically only if not aborted/overridden."""
+        with self._state_lock:
+            if (
+                self._abort_event.is_set()
+                or self._override_event.is_set()
+                or self._shutdown_event.is_set()
+            ):
+                return False
+            self._state = state
+        if self.callbacks.on_state_changed:
+            self.callbacks.on_state_changed(state, detail)
+        return True
 
     def _set_ai_acting(self, acting: bool) -> None:
         # Never arm physical takeover watch in non-mutating GUIDE mode
@@ -499,6 +525,7 @@ class SkydiveOrchestrator:
         self._override_event.clear()
         self._redirect_event.clear()
         self._pending_redirect = None
+        self._override_reason = ""
         self.screen.reset_zoom()
 
         history: list[str] = list(resume_history) if resume_history else []
@@ -546,7 +573,8 @@ class SkydiveOrchestrator:
                         history.append(f"User redirected: {interjection}")
 
                 # 1. SEE: Grab fresh frame from RAM ring buffer + derive exact matching CoordinateMapper
-                self._set_state(SessionState.SEEING, f"Step {global_step}: Observing desktop")
+                if not self._set_running_state(SessionState.SEEING, f"Step {global_step}: Observing desktop"):
+                    break
                 frame = self.screen.latest_frame(max_age_s=0.35)
                 mapper = CoordinateMapper(
                     virtual_desktop=frame.virtual_desktop,
@@ -562,11 +590,17 @@ class SkydiveOrchestrator:
                     uia_timeout_ms=self.config.vision.uia_timeout_ms,
                 )
 
+                if self._abort_event.is_set() or self._override_event.is_set() or self._shutdown_event.is_set():
+                    break
+                if self._redirect_event.is_set():
+                    continue
+
                 # 2. THINK: Stream VLM plan with instant cancellation support
-                self._set_state(
+                if not self._set_running_state(
                     SessionState.THINKING,
                     f"Step {global_step}: Reasoning ({self.config.active_profile})",
-                )
+                ):
+                    break
                 messages = [
                     {
                         "role": "system",
@@ -595,8 +629,19 @@ class SkydiveOrchestrator:
                 if self.callbacks.on_metrics:
                     self.callbacks.on_metrics(vlm_res.metrics)
 
-                if vlm_res.cancelled:
-                    if self._redirect_event.is_set():
+                if (
+                    vlm_res.cancelled
+                    or self._abort_event.is_set()
+                    or self._override_event.is_set()
+                    or self._shutdown_event.is_set()
+                    or self._redirect_event.is_set()
+                ):
+                    if (
+                        self._redirect_event.is_set()
+                        and not self._abort_event.is_set()
+                        and not self._override_event.is_set()
+                        and not self._shutdown_event.is_set()
+                    ):
                         # Loop immediately with the new redirect instruction!
                         continue
                     break
@@ -735,6 +780,8 @@ class SkydiveOrchestrator:
                         # Pause override watch while user interacts with ConfirmationCard
                         self._set_ai_acting(False)
                         approved = self._request_user_confirmation(action, decision, mapper)
+                        if self._abort_event.is_set() or self._override_event.is_set() or self._shutdown_event.is_set():
+                            break
                         if not approved:
                             msg = f"User denied: {decision.requires_summary or decision.reason}"
                             self._emit_log(msg)
@@ -770,10 +817,14 @@ class SkydiveOrchestrator:
                             self._set_ai_acting(True)
 
                     # Execute the approved action with physical human-override continuously armed
-                    self._set_state(SessionState.ACTING, f"Executing {action.type.value}")
+                    if not self._set_running_state(SessionState.ACTING, f"Executing {action.type.value}"):
+                        break
                     if self._mode == InteractionMode.ACT and not self._is_interrupted():
                         self._set_ai_acting(True)
                     executed = self._execute_action(action, mapper)
+                    if self._is_interrupted():
+                        history.append(f"Interrupted during {self._summarize_action(action)}")
+                        break
                     if not executed:
                         msg = f"Skipped unsupported or aborted action: {self._summarize_action(action)}"
                         self._emit_log(msg)
@@ -799,7 +850,9 @@ class SkydiveOrchestrator:
                     )
 
             should_set_paused = False
+            paused_detail = "Paused — user has control"
             should_set_idle = False
+            idle_detail = "Ready"
             with self._state_lock:
                 self._active_task = None
                 if (
@@ -814,7 +867,14 @@ class SkydiveOrchestrator:
                             step_offset=step_offset + steps_done,
                             source=source,
                         )
-                        should_set_paused = True
+                        if self._state != SessionState.PAUSED_USER_OVERRIDE:
+                            should_set_paused = True
+                            if self._override_reason:
+                                paused_detail = f"Paused: {self._override_reason}"
+                elif self._abort_event.is_set() and not self._shutdown_event.is_set():
+                    if self._state != SessionState.IDLE:
+                        should_set_idle = True
+                        idle_detail = "Stopped"
                 elif not self._abort_event.is_set() and not self._shutdown_event.is_set():
                     self._record_session_memory_locked(
                         current_goal,
@@ -824,9 +884,9 @@ class SkydiveOrchestrator:
                     should_set_idle = True
 
             if should_set_paused:
-                self._set_state(SessionState.PAUSED_USER_OVERRIDE, "Paused — user has control")
+                self._set_state(SessionState.PAUSED_USER_OVERRIDE, paused_detail)
             elif should_set_idle:
-                self._set_state(SessionState.IDLE, "Ready")
+                self._set_state(SessionState.IDLE, idle_detail)
         finally:
             with self._state_lock:
                 self._active_task = None

@@ -58,10 +58,23 @@ def test_resolve_vk_llm_aliases_and_ctypes_signatures() -> None:
         "shift_l": 0x10,
         "shift_r": 0x10,
         "alt_l": 0x12,
+        "left_windows": 0x5B,
+        "left_command": 0x5B,
+        "cmd_l": 0x5B,
+        "left_option": 0x12,
+        "numpad_0": 0x60,
+        "numpad_9": 0x69,
         "f24": 0x87,
     }
     for alias, vk in expected.items():
         assert resolve_vk(alias) == vk, f"Mismatch for alias {alias!r}"
+
+    # Verify ActionSpec normalizes chord strings inside lists and preserves space/'+' keys
+    from local_skydive.models import ActionSpec, ActionType
+
+    assert ActionSpec(type=ActionType.HOTKEY, keys=["ctrl+c"]).keys == ["ctrl", "c"]
+    assert ActionSpec(type=ActionType.HOTKEY, keys=["ctrl++"]).keys == ["ctrl", "+"]
+    assert ActionSpec(type=ActionType.HOTKEY, keys=["ctrl", " "]).keys == ["ctrl", " "]
 
     # Verify explicit 64-bit-safe ctypes signatures are declared directly in win32_input
     assert win32_input.user32.SendInput.argtypes is not None
@@ -127,6 +140,25 @@ def test_hotkey_releases_pressed_keys_on_abort_or_error_and_handles_unknown_keys
         ctrl.hotkey(["ctrl", "shift", "p"])
     # Ctrl down, Shift down, boom on 'p' -> finally releases Shift up then Ctrl up!
     assert sent_events == [(0x11, False), (0x10, False), (0x10, True), (0x11, True)]
+
+    # 4. CRLF in type_text sends a single Enter (not double Enter from \r + \n)
+    enter_count = 0
+    unicode_scans: list[int] = []
+
+    def fake_send_crlf(inputs):
+        nonlocal enter_count
+        for inp in inputs:
+            if inp.ki.wVk == 0x0D and not (inp.ki.dwFlags & KEYEVENTF_KEYUP):
+                enter_count += 1
+            elif inp.ki.wVk == 0 and not (inp.ki.dwFlags & KEYEVENTF_KEYUP):
+                unicode_scans.append(int(inp.ki.wScan))
+        return len(inputs)
+
+    monkeypatch.setattr(win32_input, "_send_inputs", fake_send_crlf)
+    ctrl.config.typing_delay_ms = 0
+    ctrl.type_text("a\r\nb", press_enter=False)
+    assert enter_count == 1
+    assert unicode_scans == [ord("a"), ord("b")]
 
 
 def test_dpi_awareness_cursor_and_foreground_window_query() -> None:
