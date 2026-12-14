@@ -153,10 +153,6 @@ class INPUT(ctypes.Structure):
     ]
 
 
-class POINT(ctypes.Structure):
-    _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
-
-
 def enable_per_monitor_dpi_awareness() -> None:
     """Enable Per-Monitor V2 DPI awareness so 5120x2160 coordinates are always physical pixels."""
     try:
@@ -170,7 +166,7 @@ def enable_per_monitor_dpi_awareness() -> None:
 
 
 def get_cursor_position() -> tuple[int, int]:
-    pt = POINT()
+    pt = wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(pt))
     return int(pt.x), int(pt.y)
 

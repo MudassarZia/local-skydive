@@ -45,9 +45,20 @@ class CapturedFrame:
     def encode_jpeg_base64(
         self, max_width: int = 1920, max_height: int = 1080, quality: int = 82
     ) -> tuple[str, tuple[int, int]]:
-        """Encode frame to aspect-preserved JPEG data URL string in RAM."""
+        """Encode frame to aspect-preserved JPEG data URL string in RAM.
+
+        For zoomed sub-regions with tiny native text (e.g. 9px taskbar clock on 5120x2160),
+        gently upscales small crops (up to 2x, capped at 1280px) so ViT patches resolve tiny digits clearly.
+        Normalized [0..1000] coordinates remain invariant to output image scale.
+        """
         w, h = self.image.size
-        out_w, out_h = compute_scaled_dimensions(w, h, max_width, max_height)
+        is_zoomed = self.region != self.virtual_desktop
+        if is_zoomed and max(w, h) < 960:
+            scale = min(2.0, 1280.0 / max(1, w), 1080.0 / max(1, h), max_width / max(1, w), max_height / max(1, h))
+            out_w = max(2, int(round(w * scale)) & ~1)
+            out_h = max(2, int(round(h * scale)) & ~1)
+        else:
+            out_w, out_h = compute_scaled_dimensions(w, h, max_width, max_height)
         img = self.image if (out_w == w and out_h == h) else self.image.resize((out_w, out_h), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=quality, optimize=False)
@@ -124,14 +135,19 @@ class ScreenStream:
         """Zoom future captures into the specified normalized [0..1000] rectangle."""
         with self._lock:
             self._mapper = self._mapper.zoomed(x1, y1, x2, y2)
+            # Drop stale pre-zoom frames immediately so latest_frame() never returns mismatched geometry
+            self._frames.clear()
             self._last_thumb = None
             return self._mapper
 
     def reset_zoom(self) -> CoordinateMapper:
         """Return to capturing the full virtual desktop."""
         with self._lock:
+            changed = self._mapper.capture_region != self._virtual_desktop
             self._mapper = self._mapper.reset_zoom()
-            self._last_thumb = None
+            if changed:
+                self._frames.clear()
+                self._last_thumb = None
             return self._mapper
 
     def capture_once(self, region: ScreenRegion | None = None) -> CapturedFrame:
@@ -154,7 +170,6 @@ class ScreenStream:
         thumb = compute_thumbnail(img)
         with self._lock:
             diff = frame_diff_score(self._last_thumb, thumb)
-            self._last_thumb = thumb
             frame = CapturedFrame(
                 timestamp=time.monotonic(),
                 image=img,
@@ -163,7 +178,10 @@ class ScreenStream:
                 change_score=diff,
                 thumbnail=thumb,
             )
-            self._frames.append(frame)
+            # Only append to the live ring buffer if target still matches the active capture region
+            if target == self._mapper.capture_region:
+                self._last_thumb = thumb
+                self._frames.append(frame)
             return frame
 
     def start(self) -> None:
@@ -189,11 +207,12 @@ class ScreenStream:
             self._thread = None
 
     def latest_frame(self, max_age_s: float = 0.5) -> CapturedFrame:
-        """Return the freshest frame in RAM, or perform an immediate capture if stale/empty."""
+        """Return the freshest frame matching the active capture region, or capture immediately."""
         with self._lock:
+            active_region = self._mapper.capture_region
             if self._frames:
                 f = self._frames[-1]
-                if (time.monotonic() - f.timestamp) <= max_age_s:
+                if f.region == active_region and (time.monotonic() - f.timestamp) <= max_age_s:
                     return f
         return self.capture_once()
 
@@ -267,18 +286,20 @@ class ScreenStream:
 
                     thumb = compute_thumbnail(img)
                     with self._lock:
-                        diff = frame_diff_score(self._last_thumb, thumb)
-                        self._last_thumb = thumb
-                        self._frames.append(
-                            CapturedFrame(
-                                timestamp=time.monotonic(),
-                                image=img,
-                                region=target,
-                                virtual_desktop=vdesk,
-                                change_score=diff,
-                                thumbnail=thumb,
+                        # Discard frames if zoom/reset changed active region while grab was in flight
+                        if target == self._mapper.capture_region:
+                            diff = frame_diff_score(self._last_thumb, thumb)
+                            self._last_thumb = thumb
+                            self._frames.append(
+                                CapturedFrame(
+                                    timestamp=time.monotonic(),
+                                    image=img,
+                                    region=target,
+                                    virtual_desktop=vdesk,
+                                    change_score=diff,
+                                    thumbnail=thumb,
+                                )
                             )
-                        )
                         self._capture_error = None
                 except Exception as exc:
                     self._capture_error = str(exc)

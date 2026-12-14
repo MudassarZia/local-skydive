@@ -44,7 +44,7 @@ Respond with ONLY a single valid JSON object (no markdown fences, no extra prose
 
 COORDINATE RULES:
 - ALL coordinates (x, y, x2, y2, end_x, end_y) MUST be normalized integers/floats from 0 to 1000 relative to the provided image (0,0 = top-left; 1000,1000 = bottom-right).
-- On a wide 5120x2160 monitor, if a button or text element is tiny or ambiguous, emit a `zoom_region` action (`x`, `y`, `end_x`, `end_y`) first so the next frame gives you a razor-sharp 1:1 close-up! Call `reset_zoom` when done with that area.
+- On a wide 5120x2160 monitor, if a button or text element is tiny or ambiguous, emit a `zoom_region` action (`x`, `y`, `end_x`, `end_y` in FULL-desktop 0..1000 coordinates, e.g. `850, 900, 1000, 1000` for the bottom-right corner) so the next frame gives you a sharp close-up! Calling `zoom_region` again re-aims on the full desktop; call `reset_zoom` when done.
 
 SPEED & SKYDIVE UX RULES:
 1. Always include 1 concise annotation (e.g. circle or box + short label) showing the user what you are about to interact with.
@@ -81,13 +81,17 @@ Respond with ONLY a single valid JSON object (no markdown fences, no extra prose
 RULES:
 - NEVER emit click, drag, scroll, type_text, or hotkey actions in Guide Mode. Only use `annotations` (and `zoom_region` / `reset_zoom` when you need a sharper 1:1 close-up).
 - ALL coordinates are normalized 0..1000 relative to the provided image.
-- If the user asks you to read small text (e.g. a taskbar clock, toolbar tooltip, spreadsheet cell) or locate a tiny icon on a wide high-resolution display, emit a `zoom_region` action (`x`, `y`, `end_x`, `end_y`) with `"status": "continue"` FIRST so the next frame gives you a razor-sharp 1:1 crop before you read or annotate it!
+- If the user asks you to read small text (e.g. a taskbar clock, toolbar tooltip, spreadsheet cell) or locate a tiny icon on a wide high-resolution display, emit a `zoom_region` action (`x`, `y`, `end_x`, `end_y` in FULL-desktop 0..1000 coordinates, covering a generous ~12-20% area around the target) with `"status": "continue"` FIRST so the next frame gives you a magnified close-up before you read or annotate it!
 - Use `arrow` (from x,y to x2,y2) or `circle` + `label` to point unmistakably to the exact UI control the user should use.
 """
 
 
-def build_system_prompt(mode: InteractionMode) -> str:
-    return SYSTEM_PROMPT_GUIDE if mode == InteractionMode.GUIDE else SYSTEM_PROMPT_ACT
+def build_system_prompt(mode: InteractionMode, custom_instructions: str = "") -> str:
+    base = SYSTEM_PROMPT_GUIDE if mode == InteractionMode.GUIDE else SYSTEM_PROMPT_ACT
+    extra = custom_instructions.strip()
+    if extra:
+        return f"{base}\nUSER CUSTOM INSTRUCTIONS (follow strictly unless unsafe):\n{extra}\n"
+    return base
 
 
 def build_observation_user_message(
@@ -112,8 +116,10 @@ def build_observation_user_message(
     ]
     if zoomed:
         lines.append(
-            f"ZOOM ACTIVE: Showing sub-region ({capture_region.left},{capture_region.top}) "
-            f"{capture_region.width}x{capture_region.height}. Coordinates 0..1000 map strictly to THIS zoomed image."
+            f"ZOOM ACTIVE: Showing magnified close-up of desktop sub-region ({capture_region.left},{capture_region.top}) "
+            f"{capture_region.width}x{capture_region.height}. "
+            "Annotation/click coordinates 0..1000 map strictly to THIS zoomed image. "
+            "(If you need a wider/different area, zoom_region uses full-desktop 0..1000 coords, or emit reset_zoom.)"
         )
     if window.ui_elements:
         # Convert UIA centers to normalized [0..1000] relative to current capture_region for super-accurate grounding

@@ -6,7 +6,7 @@ import argparse
 import sys
 
 from local_skydive.backend.server_manager import query_gpu_vram_mb
-from local_skydive.config import PROJECT_ROOT, AppConfig
+from local_skydive.config import PROJECT_ROOT, AppConfig, load_user_preferences
 from local_skydive.models import InteractionMode
 
 
@@ -17,7 +17,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--profile",
-        default="qwen4-35b-a3b",
+        default=None,
         help="Model profile ID (qwen4-35b-a3b, qwen4-35b-a3b-think, qwen3.5-9b-fast, ollama-qwen4)",
     )
     p.add_argument(
@@ -63,10 +63,15 @@ def run_diagnostics(config: AppConfig) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     config = AppConfig(server_port=args.port)
-    if args.profile not in config.profiles:
-        print(f"Unknown profile {args.profile!r}. Available: {', '.join(config.profiles)}", file=sys.stderr)
-        return 2
-    config.active_profile = args.profile
+    load_user_preferences(config)
+
+    if args.profile is not None:
+        if args.profile not in config.profiles:
+            print(f"Unknown profile {args.profile!r}. Available: {', '.join(config.profiles)}", file=sys.stderr)
+            return 2
+        config.active_profile = args.profile
+
+    config.initial_mode = args.mode
     if args.no_voice:
         config.voice.enabled = False
     if args.no_tts:
@@ -78,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     from local_skydive.overlay.app import LocalSkydiveApp
 
     app = LocalSkydiveApp(config, launch_server=not args.no_server)
-    app.orchestrator.set_mode(InteractionMode(args.mode))
+    app.set_mode(InteractionMode(args.mode))
     return app.run()
 
 

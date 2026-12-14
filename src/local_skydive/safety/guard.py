@@ -121,14 +121,43 @@ class SafetyGuard:
         action: ActionSpec,
         window: WindowContext,
         target_element_name: str = "",
+        target_window: WindowContext | None = None,
     ) -> SafetyDecision:
-        """Inspect a planned action against hard blocks and confirmation triggers."""
+        """Inspect a planned action against hard blocks and confirmation triggers.
+
+        When `target_window` (window directly under a pointer action's coordinates) is provided,
+        BOTH foreground and target windows are evaluated and the strictest verdict wins (BLOCK > CONFIRM > ALLOW).
+        """
         if not self.config.enabled:
             return SafetyDecision(verdict=SafetyVerdict.ALLOW, reason="Safety guard disabled")
 
         if action.type in PASSIVE_ACTION_TYPES:
             return SafetyDecision(verdict=SafetyVerdict.ALLOW, reason="Passive non-mutating action")
 
+        windows_to_check = [window]
+        if target_window is not None and (
+            target_window.hwnd != window.hwnd or target_window.pid != window.pid
+        ):
+            windows_to_check.append(target_window)
+
+        confirm_decision: SafetyDecision | None = None
+        for win in windows_to_check:
+            dec = self._evaluate_single_window(action, win, target_element_name)
+            if dec.verdict == SafetyVerdict.BLOCK:
+                return dec
+            if dec.verdict == SafetyVerdict.CONFIRM and confirm_decision is None:
+                confirm_decision = dec
+
+        if confirm_decision is not None:
+            return confirm_decision
+        return SafetyDecision(verdict=SafetyVerdict.ALLOW, reason="Passed safety checks")
+
+    def _evaluate_single_window(
+        self,
+        action: ActionSpec,
+        window: WindowContext,
+        target_element_name: str = "",
+    ) -> SafetyDecision:
         proc = window.process_name.strip().lower()
         title = window.title.strip()
 
@@ -190,11 +219,11 @@ class SafetyGuard:
                     requires_summary=f"Press {'+'.join(action.keys)} in {title or proc or 'active app'}?",
                 )
 
-            # Pressing Enter to send inside a chat/messaging/email app
+            # Pressing Enter (or typing an embedded newline) to send inside a chat/messaging/email app
             if (
                 proc in COMMUNICATION_PROCESSES
                 and (
-                    (action.type == ActionType.TYPE_TEXT and action.press_enter)
+                    (action.type == ActionType.TYPE_TEXT and (action.press_enter or "\n" in action.text))
                     or (action.type == ActionType.HOTKEY and ("enter" in keys_lower or "return" in keys_lower))
                 )
             ):

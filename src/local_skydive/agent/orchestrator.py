@@ -13,7 +13,10 @@ from local_skydive.agent.prompts import build_observation_user_message, build_sy
 from local_skydive.backend.vlm_client import InferenceMetrics, VLMClient
 from local_skydive.config import AppConfig
 from local_skydive.control.win32_input import Win32Controller
-from local_skydive.control.window_info import get_foreground_window_context
+from local_skydive.control.window_info import (
+    get_foreground_window_context,
+    get_window_context_at_point,
+)
 from local_skydive.models import (
     ActionSpec,
     ActionType,
@@ -52,6 +55,7 @@ class OrchestratorCallbacks:
     on_confirmation_request: Callable[[ConfirmationRequest], None] | None = None
     on_confirmation_closed: Callable[[], None] | None = None
     on_ai_acting_changed: Callable[[bool], None] | None = None
+    on_cursor_step: Callable[[int, int], None] | None = None
 
 
 class SkydiveOrchestrator:
@@ -66,6 +70,7 @@ class SkydiveOrchestrator:
         safety_guard: SafetyGuard | None = None,
         callbacks: OrchestratorCallbacks | None = None,
         window_provider: Callable[..., WindowContext] | None = None,
+        point_window_provider: Callable[[int, int], WindowContext] | None = None,
     ) -> None:
         self.config = config
         self.screen = screen
@@ -73,8 +78,11 @@ class SkydiveOrchestrator:
         self.callbacks = callbacks or OrchestratorCallbacks()
         self.safety_guard = safety_guard or SafetyGuard(config.safety)
         self._window_provider = window_provider or get_foreground_window_context
+        self._point_window_provider = point_window_provider or (
+            None if window_provider is not None else get_window_context_at_point
+        )
 
-        self._mode: InteractionMode = InteractionMode.ACT
+        self._mode: InteractionMode = InteractionMode(config.initial_mode)
         self._state: SessionState = SessionState.IDLE
         self._state_lock = threading.RLock()
 
@@ -94,6 +102,7 @@ class SkydiveOrchestrator:
         self.controller = controller or Win32Controller(
             config=config.control,
             abort_check=self._is_interrupted,
+            on_cursor_step=self.callbacks.on_cursor_step,
         )
 
         self._worker_thread: threading.Thread | None = None
@@ -251,6 +260,8 @@ class SkydiveOrchestrator:
 
         history: list[str] = []
         current_goal = goal
+        consecutive_zooms = 0
+        total_zooms = 0
         self._emit_log(f"Started task ({source}, mode={self._mode.value}): {current_goal}")
 
         try:
@@ -268,10 +279,13 @@ class SkydiveOrchestrator:
                     if interjection:
                         history.append(f"User redirected: {interjection}")
 
-                # 1. SEE: Grab fresh frame from RAM ring buffer + foreground window metadata
+                # 1. SEE: Grab fresh frame from RAM ring buffer + derive exact matching CoordinateMapper
                 self._set_state(SessionState.SEEING, f"Step {step}: Observing desktop")
                 frame = self.screen.latest_frame(max_age_s=0.35)
-                mapper = self.screen.mapper
+                mapper = CoordinateMapper(
+                    virtual_desktop=frame.virtual_desktop,
+                    capture_region=frame.region,
+                )
                 data_url, img_size = frame.encode_jpeg_base64(
                     max_width=self.config.vision.max_send_width,
                     max_height=self.config.vision.max_send_height,
@@ -285,7 +299,13 @@ class SkydiveOrchestrator:
                 # 2. THINK: Stream VLM plan with instant cancellation support
                 self._set_state(SessionState.THINKING, f"Step {step}: Reasoning ({self.config.active_profile})")
                 messages = [
-                    {"role": "system", "content": build_system_prompt(self._mode)},
+                    {
+                        "role": "system",
+                        "content": build_system_prompt(
+                            self._mode,
+                            custom_instructions=self.config.custom_instructions,
+                        ),
+                    },
                     build_observation_user_message(
                         goal=current_goal,
                         image_data_url=data_url,
@@ -363,20 +383,51 @@ class SkydiveOrchestrator:
                             and action.end_x is not None
                             and action.end_y is not None
                         ):
+                            consecutive_zooms += 1
+                            total_zooms += 1
+                            if consecutive_zooms > 2 or total_zooms > 4:
+                                self.screen.reset_zoom()
+                                consecutive_zooms = 0
+                                history.append(
+                                    "Reset zoom to full desktop (zoom limit reached — if the target is not visible, explain to the user with status='needs_user')"
+                                )
+                                break
+                            # Always resolve zoom_region against the full virtual desktop so a
+                            # second zoom cleanly widens or re-aims instead of trapping inside a tiny crop
+                            if self.screen.mapper.capture_region != self.screen.virtual_desktop:
+                                self.screen.reset_zoom()
                             self.screen.set_zoom_region(action.x, action.y, action.end_x, action.end_y)
                             history.append(
-                                f"Zoomed region ({action.x:.0f},{action.y:.0f})-({action.end_x:.0f},{action.end_y:.0f})"
+                                f"Zoomed full-desktop region ({action.x:.0f},{action.y:.0f})-({action.end_x:.0f},{action.end_y:.0f})"
                             )
                             break  # Re-capture zoomed image immediately on next step
                         continue
                     if action.type == ActionType.RESET_ZOOM:
+                        consecutive_zooms = 0
                         self.screen.reset_zoom()
                         history.append("Reset zoom to full desktop")
                         break
+                    consecutive_zooms = 0
 
-                    # Refresh foreground window right before safety evaluation
+                    # Refresh foreground window AND (for pointer actions) the actual window beneath target coords
                     live_win = self._window_provider(include_uia=False)
-                    decision = self.safety_guard.evaluate(action, live_win)
+                    target_win: WindowContext | None = None
+                    if (
+                        self._point_window_provider is not None
+                        and action.x is not None
+                        and action.y is not None
+                        and action.type
+                        in {
+                            ActionType.CLICK,
+                            ActionType.DOUBLE_CLICK,
+                            ActionType.RIGHT_CLICK,
+                            ActionType.DRAG,
+                            ActionType.SCROLL,
+                        }
+                    ):
+                        tpx, tpy = mapper.norm_to_screen(action.x, action.y)
+                        target_win = self._point_window_provider(tpx, tpy)
+                    decision = self.safety_guard.evaluate(action, live_win, target_window=target_win)
 
                     if decision.verdict == SafetyVerdict.BLOCK:
                         msg = f"Safety blocked: {decision.reason}"

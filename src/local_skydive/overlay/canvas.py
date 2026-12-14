@@ -15,6 +15,7 @@ from local_skydive.models import AnnotationKind, AnnotationSpec, ScreenRegion
 from local_skydive.overlay.win32_window import (
     exclude_window_from_capture,
     make_window_click_through,
+    physical_to_logical_point,
 )
 from local_skydive.vision.coordinates import CoordinateMapper
 
@@ -40,7 +41,12 @@ class SkydiveOverlayCanvas(QWidget):
     click ripples, and a subtle active-session edge aura.
     """
 
-    def __init__(self, desktop_region: ScreenRegion, theme: ThemeConfig) -> None:
+    def __init__(
+        self,
+        desktop_region: ScreenRegion,
+        theme: ThemeConfig,
+        logical_desktop: ScreenRegion | None = None,
+    ) -> None:
         super().__init__(
             None,
             Qt.WindowType.FramelessWindowHint
@@ -54,16 +60,18 @@ class SkydiveOverlayCanvas(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
         self._desktop = desktop_region
+        self._logical_desktop = logical_desktop or desktop_region
         self._theme = theme
         self._annotations: list[_ActiveAnnotation] = []
+        self._ghost_trail: list[tuple[float, float, float]] = []  # (lx, ly, timestamp)
         self._active_glow: bool = False
         self._win32_applied: bool = False
 
         self.setGeometry(
-            desktop_region.left,
-            desktop_region.top,
-            desktop_region.width,
-            desktop_region.height,
+            self._logical_desktop.left,
+            self._logical_desktop.top,
+            self._logical_desktop.width,
+            self._logical_desktop.height,
         )
 
         self._timer = QTimer(self)
@@ -90,19 +98,30 @@ class SkydiveOverlayCanvas(QWidget):
 
     def clear_annotations(self) -> None:
         self._annotations.clear()
+        self._ghost_trail.clear()
+        self.update()
+
+    def _screen_to_canvas(self, sx: int, sy: int) -> tuple[float, float]:
+        lx, ly = physical_to_logical_point(sx, sy, self._desktop, self._logical_desktop)
+        return lx - self._logical_desktop.left, ly - self._logical_desktop.top
+
+    def update_ghost_cursor(self, screen_x: int, screen_y: int) -> None:
+        """Record a synthetic AI cursor glide point to render a glowing Skydive pointer trail."""
+        lx, ly = self._screen_to_canvas(screen_x, screen_y)
+        self._ghost_trail.append((lx, ly, time.monotonic()))
+        if len(self._ghost_trail) > 16:
+            self._ghost_trail = self._ghost_trail[-16:]
         self.update()
 
     def add_annotations(self, specs: list[AnnotationSpec], mapper: CoordinateMapper) -> None:
         now = time.monotonic()
         for spec in specs:
             sx, sy = mapper.norm_to_screen(spec.x, spec.y)
-            lx = float(sx - self._desktop.left)
-            ly = float(sy - self._desktop.top)
+            lx, ly = self._screen_to_canvas(sx, sy)
             lx2 = ly2 = None
             if spec.x2 is not None and spec.y2 is not None:
                 sx2, sy2 = mapper.norm_to_screen(spec.x2, spec.y2)
-                lx2 = float(sx2 - self._desktop.left)
-                ly2 = float(sy2 - self._desktop.top)
+                lx2, ly2 = self._screen_to_canvas(sx2, sy2)
 
             color_hex = spec.color or (
                 self._theme.highlight if spec.kind == AnnotationKind.ARROW else self._theme.accent
@@ -132,13 +151,21 @@ class SkydiveOverlayCanvas(QWidget):
 
     def _tick(self) -> None:
         now = time.monotonic()
-        before = len(self._annotations)
+        before_a = len(self._annotations)
+        before_g = len(self._ghost_trail)
         self._annotations = [a for a in self._annotations if (now - a.created_at) < a.duration_s]
-        if self._annotations or self._active_glow or len(self._annotations) != before:
+        self._ghost_trail = [pt for pt in self._ghost_trail if (now - pt[2]) < 0.45]
+        if (
+            self._annotations
+            or self._ghost_trail
+            or self._active_glow
+            or len(self._annotations) != before_a
+            or len(self._ghost_trail) != before_g
+        ):
             self.update()
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
-        if not self._annotations and not self._active_glow:
+        if not self._annotations and not self._ghost_trail and not self._active_glow:
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -155,6 +182,31 @@ class SkydiveOverlayCanvas(QWidget):
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(QRectF(2, 2, self.width() - 4, self.height() - 4))
+
+        # Ghost AI cursor & fading glide trail
+        if self._ghost_trail:
+            for idx, (gx, gy, ts) in enumerate(self._ghost_trail):
+                life = max(0.0, 1.0 - (now - ts) / 0.45)
+                if life <= 0.0:
+                    continue
+                is_head = idx == len(self._ghost_trail) - 1
+                dot_col = QColor(self._theme.accent)
+                if is_head:
+                    glow = QColor(self._theme.accent)
+                    glow.setAlpha(int(70 * life))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QBrush(glow))
+                    painter.drawEllipse(QPointF(gx, gy), 16.0, 16.0)
+                    dot_col.setAlpha(int(230 * life))
+                    painter.setPen(QPen(dot_col, 2.5))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawEllipse(QPointF(gx, gy), 9.0, 9.0)
+                else:
+                    dot_col.setAlpha(int(120 * life))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QBrush(dot_col))
+                    r = 2.5 + 3.5 * life
+                    painter.drawEllipse(QPointF(gx, gy), r, r)
 
         for ann in self._annotations:
             age = now - ann.created_at

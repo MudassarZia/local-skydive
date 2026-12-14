@@ -16,19 +16,57 @@ advapi32 = ctypes.windll.advapi32
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TOKEN_QUERY = 0x0008
 TOKEN_ELEVATION_CLASS = 20
+GA_ROOT = 2
 
-
-class RECT(ctypes.Structure):
-    _fields_ = [
-        ("left", wintypes.LONG),
-        ("top", wintypes.LONG),
-        ("right", wintypes.LONG),
-        ("bottom", wintypes.LONG),
-    ]
+_UIA_MODULE = None
 
 
 class TOKEN_ELEVATION(ctypes.Structure):
     _fields_ = [("TokenIsElevated", wintypes.DWORD)]
+
+
+# Explicit 64-bit-safe Win32 ctypes signatures to avoid HANDLE/HWND truncation on x64 Windows
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD),
+]
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+
+advapi32.OpenProcessToken.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.HANDLE),
+]
+advapi32.OpenProcessToken.restype = wintypes.BOOL
+advapi32.GetTokenInformation.argtypes = [
+    wintypes.HANDLE,
+    ctypes.c_int,
+    wintypes.LPVOID,
+    wintypes.DWORD,
+    ctypes.POINTER(wintypes.DWORD),
+]
+advapi32.GetTokenInformation.restype = wintypes.BOOL
+
+user32.GetForegroundWindow.argtypes = []
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
+user32.WindowFromPoint.argtypes = [wintypes.POINT]
+user32.WindowFromPoint.restype = wintypes.HWND
+user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetAncestor.restype = wintypes.HWND
 
 
 def _get_process_info(pid: int) -> tuple[str, bool]:
@@ -67,13 +105,13 @@ def _get_process_info(pid: int) -> tuple[str, bool]:
         kernel32.CloseHandle(proc_handle)
 
 
-def get_foreground_window_context(
+def _window_context_for_hwnd(
+    hwnd: int,
+    *,
     include_uia: bool = False,
     uia_timeout_ms: int = 150,
     max_elements: int = 35,
 ) -> WindowContext:
-    """Inspect the active foreground Windows window quickly (<5ms without UIA)."""
-    hwnd = int(user32.GetForegroundWindow())
     if not hwnd:
         return WindowContext()
 
@@ -86,7 +124,7 @@ def get_foreground_window_context(
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     proc_name, is_elevated = _get_process_info(int(pid.value))
 
-    rect = RECT()
+    rect = wintypes.RECT()
     user32.GetWindowRect(hwnd, ctypes.byref(rect))
     win_rect = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
 
@@ -95,7 +133,7 @@ def get_foreground_window_context(
         elements = _try_collect_uia_elements(hwnd, timeout_ms=uia_timeout_ms, limit=max_elements)
 
     return WindowContext(
-        hwnd=hwnd,
+        hwnd=int(hwnd),
         title=title,
         process_name=proc_name,
         pid=int(pid.value),
@@ -103,6 +141,30 @@ def get_foreground_window_context(
         rect=win_rect,
         ui_elements=elements,
     )
+
+
+def get_foreground_window_context(
+    include_uia: bool = False,
+    uia_timeout_ms: int = 150,
+    max_elements: int = 35,
+) -> WindowContext:
+    """Inspect the active foreground Windows window quickly (<5ms without UIA)."""
+    hwnd = int(user32.GetForegroundWindow() or 0)
+    return _window_context_for_hwnd(
+        hwnd,
+        include_uia=include_uia,
+        uia_timeout_ms=uia_timeout_ms,
+        max_elements=max_elements,
+    )
+
+
+def get_window_context_at_point(px: int, py: int) -> WindowContext:
+    """Inspect the top-level window located directly beneath physical screen point (px, py)."""
+    child_hwnd = user32.WindowFromPoint(wintypes.POINT(int(px), int(py)))
+    if not child_hwnd:
+        return WindowContext()
+    root_hwnd = user32.GetAncestor(child_hwnd, GA_ROOT) or child_hwnd
+    return _window_context_for_hwnd(int(root_hwnd), include_uia=False)
 
 
 def _try_collect_uia_elements(
@@ -117,7 +179,10 @@ def _try_collect_uia_elements(
 
         comtypes.CoInitialize()
         try:
-            uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
+            global _UIA_MODULE
+            if _UIA_MODULE is None:
+                _UIA_MODULE = comtypes.client.GetModule("UIAutomationCore.dll")
+            uia_mod = _UIA_MODULE
             uia = comtypes.client.CreateObject(
                 "{ff48dba4-60ef-4201-aa87-54103eef594e}",
                 interface=uia_mod.IUIAutomation,

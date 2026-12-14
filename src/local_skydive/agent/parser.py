@@ -60,12 +60,27 @@ def extract_first_json_object(text: str) -> dict[str, object] | None:
 
 
 def _clamp_coord(val: object, default: float | None = None) -> float | None:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return default
     try:
         return max(0.0, min(1000.0, float(val)))
     except (TypeError, ValueError):
         return default
+
+
+def _parse_int(val: object, default: int, *, lo: int | None = None, hi: int | None = None) -> int:
+    if val is None or isinstance(val, bool):
+        res = default
+    else:
+        try:
+            res = int(round(float(val)))
+        except (TypeError, ValueError):
+            res = default
+    if lo is not None:
+        res = max(lo, res)
+    if hi is not None:
+        res = min(hi, res)
+    return res
 
 
 def _parse_annotation(raw: object) -> AnnotationSpec | None:
@@ -99,10 +114,7 @@ def _parse_annotation(raw: object) -> AnnotationSpec | None:
         radius = 28.0
 
     dur_raw = raw.get("duration_ms", 4500)
-    try:
-        duration_ms = max(300, min(30000, int(dur_raw)))
-    except (TypeError, ValueError):
-        duration_ms = 4500
+    duration_ms = _parse_int(dur_raw, 4500, lo=300, hi=30000)
 
     return AnnotationSpec(
         kind=kind,
@@ -157,8 +169,7 @@ def _parse_action(raw: object) -> ActionSpec | None:
     button = str(raw.get("button", "left")).strip().lower()
     if button not in {"left", "right", "middle"}:
         button = "left"
-    clicks = 2 if atype == ActionType.DOUBLE_CLICK else int(raw.get("clicks", 1) or 1)
-    clicks = max(1, min(3, clicks))
+    clicks = 2 if atype == ActionType.DOUBLE_CLICK else _parse_int(raw.get("clicks", 1), 1, lo=1, hi=3)
     if atype == ActionType.RIGHT_CLICK:
         button = "right"
 
@@ -181,8 +192,8 @@ def _parse_action(raw: object) -> ActionSpec | None:
         end_y=end_y,
         button=button,  # type: ignore[arg-type]
         clicks=clicks,
-        delta_x=int(raw.get("delta_x", 0) or 0),
-        delta_y=int(raw.get("delta_y", 0) or 0),
+        delta_x=_parse_int(raw.get("delta_x", 0), 0, lo=-50, hi=50),
+        delta_y=_parse_int(raw.get("delta_y", 0), 0, lo=-50, hi=50),
         text=str(raw.get("text", "") or ""),
         press_enter=bool(raw.get("press_enter", False)),
         keys=keys_val,  # validator normalizes str or list
@@ -210,14 +221,18 @@ def parse_agent_turn(raw_text: str) -> AgentTurn:
     raw_anns = obj.get("annotations")
     if isinstance(raw_anns, dict):
         raw_anns = [raw_anns]
-    annotations = [a for item in (raw_anns or []) if (a := _parse_annotation(item)) is not None]
+    elif not isinstance(raw_anns, list):
+        raw_anns = []
+    annotations = [a for item in raw_anns if (a := _parse_annotation(item)) is not None]
 
     raw_acts = obj.get("actions")
     if raw_acts is None and "action" in obj:
         raw_acts = [obj["action"]]
     elif isinstance(raw_acts, dict):
         raw_acts = [raw_acts]
-    actions = [a for item in (raw_acts or []) if (a := _parse_action(item)) is not None]
+    elif not isinstance(raw_acts, list):
+        raw_acts = []
+    actions = [a for item in raw_acts if (a := _parse_action(item)) is not None]
 
     status_raw = str(obj.get("status", "continue")).strip().lower()
     if status_raw not in {"continue", "done", "needs_user"}:

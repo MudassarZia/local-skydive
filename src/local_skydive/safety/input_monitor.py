@@ -28,24 +28,28 @@ WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_RBUTTONDOWN = 0x0204
 WM_MBUTTONDOWN = 0x0207
+WM_MOUSEWHEEL = 0x020A
+WM_MOUSEHWHEEL = 0x020E
 WM_QUIT = 0x0012
+PM_NOREMOVE = 0x0000
 
+VK_CONTROL = 0x11
+VK_MENU = 0x12
 VK_ESCAPE = 0x1B
+VK_SPACE = 0x20
 
 LLMHF_INJECTED = 0x00000001
+LLMHF_LOWER_IL_INJECTED = 0x00000002
 LLKHF_INJECTED = 0x00000010
+LLKHF_LOWER_IL_INJECTED = 0x00000002
 
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 LRESULT = ctypes.c_ssize_t
 
 
-class POINT(ctypes.Structure):
-    _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
-
-
 class MSLLHOOKSTRUCT(ctypes.Structure):
     _fields_ = [
-        ("pt", POINT),
+        ("pt", wintypes.POINT),
         ("mouseData", wintypes.DWORD),
         ("flags", wintypes.DWORD),
         ("time", wintypes.DWORD),
@@ -73,6 +77,20 @@ user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
 user32.UnhookWindowsHookEx.restype = wintypes.BOOL
 user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.PostThreadMessageW.restype = wintypes.BOOL
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.GetMessageW.restype = wintypes.BOOL
+user32.PeekMessageW.argtypes = [
+    ctypes.POINTER(wintypes.MSG),
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.UINT,
+    wintypes.UINT,
+]
+user32.PeekMessageW.restype = wintypes.BOOL
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+user32.GetCursorPos.restype = wintypes.BOOL
 
 
 class InputMonitorLogic:
@@ -98,12 +116,23 @@ class InputMonitorLogic:
         self._anchor_pos = None
 
     def process_mouse_event(
-        self, x: int, y: int, *, is_injected: bool, is_button_down: bool = False
+        self,
+        x: int,
+        y: int,
+        *,
+        is_injected: bool,
+        is_button_down: bool = False,
+        is_wheel: bool = False,
     ) -> str | None:
         """Return 'human_override' if physical user mouse activity crossed threshold, else None."""
-        if is_injected or not self._watching_override:
+        if not self._watching_override:
             return None
-        if is_button_down:
+        if is_injected:
+            # Track synthetic AI cursor moves so subsequent tiny 1px physical sensor jitter
+            # is measured against the cursor's current position, not the stale pre-glide anchor.
+            self._anchor_pos = (x, y)
+            return None
+        if is_button_down or is_wheel:
             return "human_override"
         if self._anchor_pos is None:
             self._anchor_pos = (x, y)
@@ -135,11 +164,13 @@ class GlobalInputMonitor:
         self,
         on_human_override: Callable[[str], None],
         on_double_escape: Callable[[], None],
+        on_invoke_hotkey: Callable[[], None] | None = None,
         mouse_threshold_px: int = 28,
         double_esc_window_ms: int = 450,
     ) -> None:
         self._on_human_override = on_human_override
         self._on_double_escape = on_double_escape
+        self._on_invoke_hotkey = on_invoke_hotkey
         self.logic = InputMonitorLogic(
             mouse_threshold_px=mouse_threshold_px,
             double_esc_window_ms=double_esc_window_ms,
@@ -155,7 +186,7 @@ class GlobalInputMonitor:
 
     def arm_ai_acting(self) -> None:
         """Start watching for physical human takeover while AI is acting."""
-        pt = POINT()
+        pt = wintypes.POINT()
         user32.GetCursorPos(ctypes.byref(pt))
         with self._lock:
             self.logic.arm_override_watch((int(pt.x), int(pt.y)))
@@ -193,15 +224,17 @@ class GlobalInputMonitor:
         def mouse_proc(n_code: int, w_param: int, l_param: int) -> int:
             if n_code >= 0 and l_param:
                 info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                injected = bool(info.flags & LLMHF_INJECTED)
+                injected = bool(info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED))
                 is_btn = w_param in (WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN)
-                if w_param == WM_MOUSEMOVE or is_btn:
+                is_wheel = w_param in (WM_MOUSEWHEEL, WM_MOUSEHWHEEL)
+                if w_param == WM_MOUSEMOVE or is_btn or is_wheel:
                     with self._lock:
                         event = self.logic.process_mouse_event(
                             int(info.pt.x),
                             int(info.pt.y),
                             is_injected=injected,
                             is_button_down=is_btn,
+                            is_wheel=is_wheel,
                         )
                     if event == "human_override":
                         self.disarm_ai_acting()
@@ -211,10 +244,20 @@ class GlobalInputMonitor:
         def kbd_proc(n_code: int, w_param: int, l_param: int) -> int:
             if n_code >= 0 and l_param and w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
                 info = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                injected = bool(info.flags & LLKHF_INJECTED)
+                injected = bool(info.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED))
+                vk = int(info.vkCode)
+                if (
+                    not injected
+                    and self._on_invoke_hotkey is not None
+                    and vk == VK_SPACE
+                    and (user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
+                    and (user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+                ):
+                    self._dispatch_async(self._on_invoke_hotkey)
+                    return int(user32.CallNextHookEx(None, n_code, w_param, l_param))
                 with self._lock:
                     event = self.logic.process_key_event(
-                        int(info.vkCode),
+                        vk,
                         is_injected=injected,
                         now=time.monotonic(),
                     )
@@ -229,11 +272,14 @@ class GlobalInputMonitor:
         self._mouse_cb = HOOKPROC(mouse_proc)
         self._kbd_cb = HOOKPROC(kbd_proc)
 
+        # Force Win32 thread message queue creation BEFORE signaling _ready so immediate stop() never drops WM_QUIT
+        msg = wintypes.MSG()
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
+
         h_mouse = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_cb, None, 0)
         h_kbd = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kbd_cb, None, 0)
         self._ready.set()
 
-        msg = wintypes.MSG()
         try:
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 user32.TranslateMessage(ctypes.byref(msg))

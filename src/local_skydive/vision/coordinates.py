@@ -60,9 +60,10 @@ class CoordinateMapper:
         height = min(height, self.virtual_desktop.bottom - top)
         return ScreenRegion(left=left, top=top, width=max(1, width), height=max(1, height))
 
-    def zoomed(self, x1: float, y1: float, x2: float, y2: float) -> CoordinateMapper:
+    def zoomed(self, x1: float, y1: float, x2: float, y2: float, min_size_px: int = 384) -> CoordinateMapper:
         """Return a new CoordinateMapper focused on the requested sub-region."""
-        sub = self.norm_rect_to_screen_region(x1, y1, x2, y2, min_size_px=128)
+        clamped_min = min(min_size_px, self.virtual_desktop.width, self.virtual_desktop.height)
+        sub = self.norm_rect_to_screen_region(x1, y1, x2, y2, min_size_px=max(64, clamped_min))
         return CoordinateMapper(virtual_desktop=self.virtual_desktop, capture_region=sub)
 
     def reset_zoom(self) -> CoordinateMapper:

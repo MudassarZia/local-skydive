@@ -14,6 +14,7 @@ from local_skydive.models import (
     ActionType,
     AnnotationKind,
     AnnotationSpec,
+    InteractionMode,
     SafetyDecision,
     SafetyVerdict,
     ScreenRegion,
@@ -22,7 +23,10 @@ from local_skydive.models import (
 from local_skydive.overlay.canvas import SkydiveOverlayCanvas
 from local_skydive.overlay.confirm_dialog import ConfirmationCard
 from local_skydive.overlay.hud import SkydiveHudPill
-from local_skydive.overlay.win32_window import exclude_window_from_capture
+from local_skydive.overlay.win32_window import (
+    exclude_window_from_capture,
+    physical_to_logical_point,
+)
 from local_skydive.vision.coordinates import CoordinateMapper
 
 
@@ -51,6 +55,8 @@ def test_overlay_canvas_hud_and_confirm_card_render_cleanly() -> None:
             mapper,
         )
         canvas.set_active_glow(True)
+        canvas.update_ghost_cursor(960, 540)
+        canvas.update_ghost_cursor(1020, 560)
         canvas.repaint()
 
         # Verify every preset theme applies cleanly without stylesheet errors
@@ -63,6 +69,19 @@ def test_overlay_canvas_hud_and_confirm_card_render_cleanly() -> None:
         hud.set_metrics_text("350ms TTFT | 115 tok/s")
         hud.set_audio_level(0.65)
         hud.append_log("Smoke test log line")
+
+        # Verify mode synchronization & bottom-anchored Settings drawer expansion
+        hud.set_mode(InteractionMode.GUIDE)
+        assert hud._mode_combo.currentData() == InteractionMode.GUIDE.value
+        hud._toggle_drawer(True)
+        assert hud.y() + hud.height() <= desktop.bottom
+
+        # Verify 150% DPI physical-to-logical coordinate mapping
+        phys = ScreenRegion(left=0, top=0, width=5120, height=2160)
+        logi = ScreenRegion(left=0, top=0, width=3413, height=1440)
+        lx, ly = physical_to_logical_point(2560, 1080, phys, logi)
+        assert abs(lx - 1706.5) < 0.5
+        assert abs(ly - 720.0) < 0.5
 
         confirm.show_request(
             ConfirmationRequest(

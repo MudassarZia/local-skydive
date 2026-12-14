@@ -34,10 +34,16 @@ class SkydiveHudPill(QWidget):
     pointer_speed_changed = Signal(float)
     theme_changed = Signal(str)
     safety_option_changed = Signal(str, bool)
+    custom_instructions_changed = Signal(str)
     clear_overlay_clicked = Signal()
     quit_clicked = Signal()
 
-    def __init__(self, config: AppConfig, desktop: ScreenRegion) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        desktop: ScreenRegion,
+        logical_desktop: ScreenRegion | None = None,
+    ) -> None:
         super().__init__(
             None,
             Qt.WindowType.FramelessWindowHint
@@ -47,6 +53,7 @@ class SkydiveHudPill(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._config = config
         self._desktop = desktop
+        self._logical_desktop = logical_desktop or desktop
         self._drag_pos: QPoint | None = None
         self._excluded = False
         self._mic_active = config.voice.enabled
@@ -126,6 +133,9 @@ class SkydiveHudPill(QWidget):
         self._mode_combo.setObjectName("pillCombo")
         self._mode_combo.addItem("Act", InteractionMode.ACT.value)
         self._mode_combo.addItem("Guide Only", InteractionMode.GUIDE.value)
+        m_idx = self._mode_combo.findData(config.initial_mode)
+        if m_idx >= 0:
+            self._mode_combo.setCurrentIndex(m_idx)
         self._mode_combo.currentIndexChanged.connect(
             lambda _: self.mode_changed.emit(str(self._mode_combo.currentData()))
         )
@@ -206,6 +216,21 @@ class SkydiveHudPill(QWidget):
 
         drawer_layout.addLayout(opts_row)
 
+        ci_row = QHBoxLayout()
+        ci_row.setSpacing(8)
+        ci_row.addWidget(QLabel("Custom Instructions:"))
+        self._custom_instr_input = QLineEdit()
+        self._custom_instr_input.setObjectName("commandInput")
+        self._custom_instr_input.setPlaceholderText(
+            "Optional rules Skydive always follows (e.g. 'Prefer Chrome; never close VS Code') • Ctrl+Alt+Space summons HUD"
+        )
+        self._custom_instr_input.setText(config.custom_instructions)
+        self._custom_instr_input.editingFinished.connect(
+            lambda: self.custom_instructions_changed.emit(self._custom_instr_input.text().strip())
+        )
+        ci_row.addWidget(self._custom_instr_input, 1)
+        drawer_layout.addLayout(ci_row)
+
         self._log_view = QPlainTextEdit()
         self._log_view.setReadOnly(True)
         self._log_view.setMaximumBlockCount(120)
@@ -228,9 +253,34 @@ class SkydiveHudPill(QWidget):
 
     def _reposition_bottom_center(self) -> None:
         self.adjustSize()
-        x = self._desktop.left + (self._desktop.width - self.width()) // 2
-        y = self._desktop.bottom - self.height() - 62
-        self.move(max(self._desktop.left + 12, x), max(self._desktop.top + 12, y))
+        x = self._logical_desktop.left + (self._logical_desktop.width - self.width()) // 2
+        y = self._logical_desktop.bottom - self.height() - 62
+        self.move(
+            max(self._logical_desktop.left + 12, x),
+            max(self._logical_desktop.top + 12, y),
+        )
+
+    def set_mode(self, mode: InteractionMode) -> None:
+        idx = self._mode_combo.findData(mode.value)
+        if idx >= 0 and self._mode_combo.currentIndex() != idx:
+            self._mode_combo.blockSignals(True)
+            self._mode_combo.setCurrentIndex(idx)
+            self._mode_combo.blockSignals(False)
+
+    def set_profile(self, profile_id: str) -> None:
+        idx = self._profile_combo.findData(profile_id)
+        if idx >= 0 and self._profile_combo.currentIndex() != idx:
+            self._profile_combo.blockSignals(True)
+            self._profile_combo.setCurrentIndex(idx)
+            self._profile_combo.blockSignals(False)
+
+    def focus_command_input(self) -> None:
+        """Summon HUD to front and focus the command bar (e.g. via global Ctrl+Alt+Space hotkey)."""
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self._input.setFocus()
+        self._input.selectAll()
 
     def apply_theme(self, theme: ThemeConfig) -> None:
         self.setStyleSheet(
@@ -274,6 +324,14 @@ class SkydiveHudPill(QWidget):
                 border-radius: 8px;
                 padding: 6px 10px;
                 font-size: 12px;
+            }}
+            QComboBox#pillCombo QAbstractItemView {{
+                background-color: {theme.hud_bg};
+                color: {theme.hud_text};
+                border: 1px solid {theme.hud_border};
+                selection-background-color: {theme.accent};
+                selection-color: #08121E;
+                outline: 0;
             }}
             QPushButton#accentBtn {{
                 background-color: {theme.accent};
@@ -379,8 +437,19 @@ class SkydiveHudPill(QWidget):
         self.pointer_speed_changed.emit(speed)
 
     def _toggle_drawer(self, expanded: bool) -> None:
+        # Keep the bottom edge anchored so expanding the Settings drawer never pushes off-screen
+        old_bottom = self.y() + self.height()
         self._drawer.setVisible(expanded)
         self.adjustSize()
+        new_y = max(
+            self._logical_desktop.top + 12,
+            min(self._logical_desktop.bottom - self.height() - 12, old_bottom - self.height()),
+        )
+        new_x = max(
+            self._logical_desktop.left + 12,
+            min(self._logical_desktop.right - self.width() - 12, self.x()),
+        )
+        self.move(new_x, new_y)
 
     # Smooth dragging on the HUD pill background
     def mousePressEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]

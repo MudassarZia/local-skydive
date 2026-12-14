@@ -26,12 +26,14 @@ class LocalVoiceListener:
         on_speech_start: Callable[[], None] | None = None,
         on_level: Callable[[float], None] | None = None,
         on_status: Callable[[str], None] | None = None,
+        is_tts_speaking: Callable[[], bool] | None = None,
     ) -> None:
         self.config = config
         self._on_transcript = on_transcript
         self._on_speech_start = on_speech_start
         self._on_level = on_level
         self._on_status = on_status
+        self._is_tts_speaking = is_tts_speaking
 
         self._running = threading.Event()
         self._muted = threading.Event()
@@ -136,9 +138,13 @@ class LocalVoiceListener:
                 self._on_level(min(1.0, rms * 10.0))
 
             dynamic_thresh = max(self.config.vad_energy_threshold, noise_floor * 2.4)
+            tts_active = bool(
+                self.config.tts_echo_guard and self._is_tts_speaking and self._is_tts_speaking()
+            )
+            effective_thresh = max(dynamic_thresh * 3.0, 0.08) if tts_active else dynamic_thresh
             now = time.monotonic()
 
-            if rms >= dynamic_thresh:
+            if rms >= effective_thresh:
                 if not in_speech:
                     in_speech = True
                     speech_start_ts = now
@@ -149,8 +155,9 @@ class LocalVoiceListener:
                 silence_start = None
             else:
                 if not in_speech:
-                    # Slowly track ambient room noise floor
-                    noise_floor = 0.96 * noise_floor + 0.04 * rms
+                    # Do not adapt ambient noise floor upward during TTS playback
+                    if not tts_active:
+                        noise_floor = 0.96 * noise_floor + 0.04 * rms
                     pre_roll.append(chunk)
                     if len(pre_roll) > 8:  # ~240ms pre-roll
                         pre_roll.pop(0)

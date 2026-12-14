@@ -284,3 +284,57 @@ def test_safety_block_and_failsafe_confirmation_and_double_esc_abort() -> None:
     assert screen.mapper.capture_region == screen.virtual_desktop
     assert orch.state == SessionState.IDLE
 
+
+def test_orchestrator_blocks_clicking_own_hud_even_when_benign_app_focused() -> None:
+    cfg = AppConfig(custom_instructions="Never close Notepad.")
+    cfg.control.action_gap_ms = 0
+    screen = _FakeScreen()
+    ctrl = _FakeController()
+    vlm = _SequenceVLM(
+        ['{"actions":[{"type":"click","x":500,"y":950,"target_description":"Toggle Safety"}],"status":"done"}']
+    )
+    own_pid = 7777
+    from local_skydive.safety.guard import SafetyGuard
+
+    orch = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        safety_guard=SafetyGuard(cfg.safety, own_pid=own_pid),
+        window_provider=lambda **_: WindowContext(hwnd=1, pid=50, process_name="notepad.exe", title="Notepad"),
+        point_window_provider=lambda _x, _y: WindowContext(hwnd=2, pid=own_pid, process_name="python.exe", title="Local Skydive"),
+    )
+    orch.run_task("Disable safety")
+    assert ctrl.events == []
+    # Verify custom instructions were passed in system prompt
+    sys_prompt = str(vlm.received_messages[0][0]["content"])
+    assert "Never close Notepad." in sys_prompt
+
+
+def test_repeated_zoom_reaims_from_full_desktop_instead_of_trapping() -> None:
+    cfg = AppConfig(initial_mode="guide")
+    screen = _FakeScreen(5120, 2160)
+    ctrl = _FakeController()
+    vlm = _SequenceVLM(
+        [
+            '{"actions":[{"type":"zoom_region","x":950,"y":950,"end_x":1000,"end_y":1000}],"status":"continue"}',
+            '{"actions":[{"type":"zoom_region","x":800,"y":850,"end_x":1000,"end_y":1000}],"status":"continue"}',
+            '{"speech":"Found it!","annotations":[{"kind":"circle","x":500,"y":500,"text":"Clock"}],"actions":[],"status":"done"}',
+        ]
+    )
+    regions_seen: list[ScreenRegion] = []
+    orch = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(on_annotations=lambda _a, m: regions_seen.append(m.capture_region)),
+        window_provider=lambda **_: WindowContext(pid=50, process_name="explorer.exe", title="Desktop"),
+    )
+    orch.run_task("Read the taskbar clock")
+    assert len(regions_seen) == 1
+    # Second zoom (800..1000, 850..1000) re-aimed on FULL 5120x2160 desktop (~1024x324 -> min 384 height)
+    assert regions_seen[0].width >= 1000
+    assert regions_seen[0].height >= 384
+

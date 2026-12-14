@@ -9,7 +9,10 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWi
 from local_skydive.agent.orchestrator import ConfirmationRequest
 from local_skydive.config import ThemeConfig
 from local_skydive.models import ScreenRegion
-from local_skydive.overlay.win32_window import exclude_window_from_capture
+from local_skydive.overlay.win32_window import (
+    exclude_window_from_capture,
+    physical_to_logical_point,
+)
 
 
 class ConfirmationCard(QWidget):
@@ -17,7 +20,12 @@ class ConfirmationCard(QWidget):
 
     decided = Signal(bool)
 
-    def __init__(self, desktop: ScreenRegion, theme: ThemeConfig) -> None:
+    def __init__(
+        self,
+        desktop: ScreenRegion,
+        theme: ThemeConfig,
+        logical_desktop: ScreenRegion | None = None,
+    ) -> None:
         super().__init__(
             None,
             Qt.WindowType.FramelessWindowHint
@@ -26,6 +34,7 @@ class ConfirmationCard(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._desktop = desktop
+        self._logical_desktop = logical_desktop or desktop
         self._theme = theme
         self._excluded = False
         self.setFixedWidth(400)
@@ -138,16 +147,17 @@ class ConfirmationCard(QWidget):
         self._reason.setText(req.decision.reason)
         self.adjustSize()
 
-        # Position right near the target without going off-screen
+        # Position right near the target in Qt logical coordinates without going off-screen
         w, h = self.width(), self.height()
+        lx, ly = physical_to_logical_point(req.screen_x, req.screen_y, self._desktop, self._logical_desktop)
         px = max(
-            self._desktop.left + 20,
-            min(self._desktop.right - w - 20, req.screen_x - w // 2),
+            self._logical_desktop.left + 20,
+            min(self._logical_desktop.right - w - 20, round(lx) - w // 2),
         )
-        py = req.screen_y + 36
-        if py + h > self._desktop.bottom - 90:
-            py = max(self._desktop.top + 20, req.screen_y - h - 36)
-        self.move(px, py)
+        py = round(ly) + 36
+        if py + h > self._logical_desktop.bottom - 90:
+            py = max(self._logical_desktop.top + 20, round(ly) - h - 36)
+        self.move(int(px), int(py))
         self.show()
         self.raise_()
         self.activateWindow()

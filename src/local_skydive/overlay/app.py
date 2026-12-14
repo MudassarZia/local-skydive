@@ -14,12 +14,13 @@ from local_skydive.agent.orchestrator import (
 )
 from local_skydive.backend.server_manager import LocalServerManager, query_gpu_vram_mb
 from local_skydive.backend.vlm_client import InferenceMetrics, VLMClient
-from local_skydive.config import PRESET_THEMES, AppConfig
+from local_skydive.config import PRESET_THEMES, AppConfig, save_user_preferences
 from local_skydive.control.win32_input import enable_per_monitor_dpi_awareness
 from local_skydive.models import AnnotationSpec, InteractionMode, SessionState
 from local_skydive.overlay.canvas import SkydiveOverlayCanvas
 from local_skydive.overlay.confirm_dialog import ConfirmationCard
 from local_skydive.overlay.hud import SkydiveHudPill
+from local_skydive.overlay.win32_window import get_qt_logical_desktop
 from local_skydive.safety.input_monitor import GlobalInputMonitor
 from local_skydive.vision.capture import ScreenStream
 from local_skydive.vision.coordinates import CoordinateMapper
@@ -38,28 +39,56 @@ class _UiBridge(QObject):
     confirmation_requested = Signal(object)
     confirmation_closed = Signal()
     audio_level_changed = Signal(float)
+    vram_updated = Signal(object)
+    cursor_moved = Signal(int, int)
+    invoke_hud = Signal()
+    profile_synced = Signal(str)
 
 
 class LocalSkydiveApp:
     """Top-level desktop application controller."""
 
-    def __init__(self, config: AppConfig, *, launch_server: bool = True) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        *,
+        launch_server: bool = True,
+        persist_prefs: bool = True,
+    ) -> None:
         self.config = config
         self._launch_server = launch_server
+        self._persist_prefs = persist_prefs
+        self._shutting_down = False
+        self._switch_lock = threading.Lock()
+        self._vram_poll_inflight = threading.Event()
+        self._last_vram: tuple[int, int] | None = None
 
         enable_per_monitor_dpi_awareness()
         self.qt_app = QApplication.instance() or QApplication(sys.argv)
         self.qt_app.setQuitOnLastWindowClosed(False)
 
         self.screen = ScreenStream(config.vision)
+        self._logical_desktop = get_qt_logical_desktop(self.screen.virtual_desktop)
         self.server = LocalServerManager(config)
         self.vlm = VLMClient(config)
         self.speaker = LocalVoiceSpeaker(config.voice)
 
         self.bridge = _UiBridge()
-        self.canvas = SkydiveOverlayCanvas(self.screen.virtual_desktop, config.theme)
-        self.confirm_card = ConfirmationCard(self.screen.virtual_desktop, config.theme)
-        self.hud = SkydiveHudPill(config, self.screen.virtual_desktop)
+        self.canvas = SkydiveOverlayCanvas(
+            self.screen.virtual_desktop,
+            config.theme,
+            logical_desktop=self._logical_desktop,
+        )
+        self.confirm_card = ConfirmationCard(
+            self.screen.virtual_desktop,
+            config.theme,
+            logical_desktop=self._logical_desktop,
+        )
+        self.hud = SkydiveHudPill(
+            config,
+            self.screen.virtual_desktop,
+            logical_desktop=self._logical_desktop,
+        )
 
         callbacks = OrchestratorCallbacks(
             on_state_changed=lambda st, d: self.bridge.state_changed.emit(st, d),
@@ -71,6 +100,7 @@ class LocalSkydiveApp:
             on_confirmation_request=lambda req: self.bridge.confirmation_requested.emit(req),
             on_confirmation_closed=lambda: self.bridge.confirmation_closed.emit(),
             on_ai_acting_changed=self._on_ai_acting_changed,
+            on_cursor_step=lambda x, y: self.bridge.cursor_moved.emit(x, y),
         )
         self.orchestrator = SkydiveOrchestrator(
             config=config,
@@ -81,6 +111,7 @@ class LocalSkydiveApp:
         self.input_monitor = GlobalInputMonitor(
             on_human_override=self._on_human_override,
             on_double_escape=self._on_double_escape,
+            on_invoke_hotkey=lambda: self.bridge.invoke_hud.emit(),
             mouse_threshold_px=config.safety.human_override_mouse_px,
             double_esc_window_ms=config.safety.double_esc_window_ms,
         )
@@ -90,6 +121,7 @@ class LocalSkydiveApp:
             on_speech_start=self.speaker.cancel_current,
             on_level=lambda lvl: self.bridge.audio_level_changed.emit(lvl),
             on_status=lambda s: self.bridge.log_received.emit(s),
+            is_tts_speaking=lambda: self.speaker.is_speaking,
         )
 
         self._wire_signals()
@@ -108,16 +140,21 @@ class LocalSkydiveApp:
         self.bridge.confirmation_requested.connect(self.confirm_card.show_request)
         self.bridge.confirmation_closed.connect(self.confirm_card.hide)
         self.bridge.audio_level_changed.connect(self.hud.set_audio_level)
+        self.bridge.vram_updated.connect(self._on_vram_updated)
+        self.bridge.cursor_moved.connect(self.canvas.update_ghost_cursor)
+        self.bridge.invoke_hud.connect(self.hud.focus_command_input)
+        self.bridge.profile_synced.connect(self.hud.set_profile)
 
         self.confirm_card.decided.connect(self.orchestrator.resolve_confirmation)
         self.hud.command_submitted.connect(lambda txt: self.orchestrator.submit_user_input(txt, source="text"))
         self.hud.stop_clicked.connect(lambda: self._on_double_escape())
         self.hud.mic_toggled.connect(self._handle_mic_toggle)
-        self.hud.mode_changed.connect(lambda m: self.orchestrator.set_mode(InteractionMode(m)))
+        self.hud.mode_changed.connect(self._handle_mode_changed)
         self.hud.profile_changed.connect(self._handle_profile_switch)
         self.hud.pointer_speed_changed.connect(self._handle_speed_changed)
         self.hud.theme_changed.connect(self._handle_theme_changed)
         self.hud.safety_option_changed.connect(self._handle_safety_toggle)
+        self.hud.custom_instructions_changed.connect(self._handle_custom_instructions_changed)
         self.hud.clear_overlay_clicked.connect(self.canvas.clear_annotations)
         self.hud.quit_clicked.connect(self.shutdown)
 
@@ -150,20 +187,54 @@ class LocalSkydiveApp:
     def _handle_annotations(self, anns: list[AnnotationSpec], mapper: CoordinateMapper) -> None:
         self.canvas.add_annotations(anns, mapper)
 
+    def set_mode(self, mode: InteractionMode) -> None:
+        """Synchronize operating mode across both orchestrator and HUD."""
+        self.config.initial_mode = mode.value  # type: ignore[assignment]
+        self.orchestrator.set_mode(mode)
+        self.hud.set_mode(mode)
+
+    def _handle_mode_changed(self, mode_str: str) -> None:
+        self.config.initial_mode = mode_str  # type: ignore[assignment]
+        self.orchestrator.set_mode(InteractionMode(mode_str))
+
+    def _save_prefs(self) -> None:
+        if self._persist_prefs:
+            save_user_preferences(self.config)
+
     def _handle_metrics(self, metrics: InferenceMetrics) -> None:
         self._last_metrics = metrics
+        self._render_metrics_badge()
         self._refresh_vram_badge()
 
-    def _refresh_vram_badge(self) -> None:
+    def _on_vram_updated(self, vram: tuple[int, int] | None) -> None:
+        self._last_vram = vram
+        self._render_metrics_badge()
+
+    def _render_metrics_badge(self) -> None:
         parts: list[str] = []
         if self._last_metrics is not None:
             parts.append(
                 f"{self._last_metrics.ttft_ms:.0f}ms TTFT • {self._last_metrics.tokens_per_sec:.1f} tok/s"
             )
-        vram = query_gpu_vram_mb()
-        if vram is not None:
-            parts.append(f"VRAM {vram[0] / 1024:.1f}/{vram[1] / 1024:.0f} GB")
+        if self._last_vram is not None:
+            parts.append(f"VRAM {self._last_vram[0] / 1024:.1f}/{self._last_vram[1] / 1024:.0f} GB")
         self.hud.set_metrics_text("  |  ".join(parts))
+
+    def _refresh_vram_badge(self) -> None:
+        """Query nvidia-smi off the Qt GUI thread so the HUD never stalls."""
+        if self._shutting_down or self._vram_poll_inflight.is_set():
+            return
+        self._vram_poll_inflight.set()
+
+        def _poll() -> None:
+            try:
+                vram = query_gpu_vram_mb()
+                if not self._shutting_down:
+                    self.bridge.vram_updated.emit(vram)
+            finally:
+                self._vram_poll_inflight.clear()
+
+        threading.Thread(target=_poll, name="skydive-vram-poll", daemon=True).start()
 
     def _handle_mic_toggle(self, enabled: bool) -> None:
         if enabled:
@@ -176,6 +247,7 @@ class LocalSkydiveApp:
 
     def _handle_speed_changed(self, speed: float) -> None:
         self.config.control.pointer_speed = speed
+        self._save_prefs()
 
     def _handle_theme_changed(self, theme_name: str) -> None:
         theme = PRESET_THEMES.get(theme_name)
@@ -184,6 +256,7 @@ class LocalSkydiveApp:
             self.canvas.set_theme(theme)
             self.hud.apply_theme(theme)
             self.confirm_card.apply_theme(theme)
+            self._save_prefs()
 
     def _handle_safety_toggle(self, key: str, value: bool) -> None:
         if key == "confirm_high_stakes":
@@ -192,12 +265,22 @@ class LocalSkydiveApp:
             self.config.safety.block_terminals = value
         elif key == "tts_enabled":
             self.config.voice.tts_enabled = value
-            if not value:
+            if value:
+                self.speaker.start()
+            else:
                 self.speaker.cancel_current()
+        self._save_prefs()
+
+    def _handle_custom_instructions_changed(self, text: str) -> None:
+        self.config.custom_instructions = text[:1000]
+        self._save_prefs()
+        self.bridge.log_received.emit("Updated custom instructions")
 
     def _handle_profile_switch(self, profile_id: str) -> None:
+        self.orchestrator.abort_session(f"Switching model profile to {profile_id}")
         if not self._launch_server:
             self.config.active_profile = profile_id
+            self._save_prefs()
             return
         threading.Thread(
             target=self._start_model_async,
@@ -207,14 +290,22 @@ class LocalSkydiveApp:
         ).start()
 
     def _start_model_async(self, profile_id: str) -> None:
-        self.bridge.state_changed.emit(SessionState.STARTING_MODEL, f"Loading {profile_id}...")
-        try:
-            self.server.ensure_started(profile_id)
-            self.bridge.log_received.emit(f"Local inference ready: {profile_id}")
-            self.bridge.state_changed.emit(SessionState.IDLE, f"Ready ({profile_id})")
-        except Exception as exc:
-            self.bridge.log_received.emit(f"Failed starting {profile_id}: {exc}")
-            self.bridge.state_changed.emit(SessionState.ERROR, str(exc))
+        with self._switch_lock:
+            if self._shutting_down:
+                return
+            self.bridge.state_changed.emit(SessionState.STARTING_MODEL, f"Loading {profile_id}...")
+            try:
+                self.server.ensure_started(profile_id)
+                self._save_prefs()
+                self.bridge.log_received.emit(f"Local inference ready: {profile_id}")
+                self.bridge.state_changed.emit(SessionState.IDLE, f"Ready ({profile_id})")
+                self._refresh_vram_badge()
+            except Exception as exc:
+                if self._shutting_down:
+                    return
+                self.bridge.profile_synced.emit(self.config.active_profile)
+                self.bridge.log_received.emit(f"Failed starting {profile_id}: {exc}")
+                self.bridge.state_changed.emit(SessionState.ERROR, str(exc))
 
     def run(self) -> int:
         self.canvas.show()
@@ -242,6 +333,7 @@ class LocalSkydiveApp:
         return int(self.qt_app.exec())
 
     def shutdown(self) -> None:
+        self._shutting_down = True
         self._vram_timer.stop()
         self.orchestrator.stop()
         self.voice_listener.stop()

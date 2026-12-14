@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import pytest
 
+from local_skydive.config import VoiceConfig
 from local_skydive.control.win32_input import (
     enable_per_monitor_dpi_awareness,
     get_cursor_position,
     resolve_vk,
 )
-from local_skydive.control.window_info import get_foreground_window_context
+from local_skydive.control.window_info import (
+    get_foreground_window_context,
+    get_window_context_at_point,
+)
+from local_skydive.voice.tts import LocalVoiceSpeaker
 
 
 def test_resolve_vk_standard_keys_and_invalid_key() -> None:
@@ -34,3 +39,22 @@ def test_dpi_awareness_cursor_and_foreground_window_query() -> None:
     assert isinstance(win.title, str)
     assert isinstance(win.process_name, str)
     assert len(win.rect) == 4
+
+    pt_win = get_window_context_at_point(x, y)
+    assert isinstance(pt_win.title, str)
+    assert isinstance(pt_win.process_name, str)
+
+
+def test_tts_speaker_lazy_starts_after_toggled_on() -> None:
+    cfg = VoiceConfig(tts_enabled=False, tts_engine="sapi")
+    spk = LocalVoiceSpeaker(cfg)
+    spk.start()
+    assert spk._thread is None
+    try:
+        cfg.tts_enabled = True
+        spk.speak(" ")  # whitespace ignored
+        assert spk._thread is None
+        spk.speak("ready")
+        assert spk._thread is not None and spk._thread.is_alive()
+    finally:
+        spk.stop()

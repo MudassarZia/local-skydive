@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 
 from local_skydive.config import VoiceConfig
 
-# SAPI SpeechVoiceSpeakFlags
+# SAPI SpeechVoiceSpeakFlags / SpeechRunState
 SVSFlagsAsync = 1
 SVSFPurgeBeforeSpeak = 2
+SRSEIsSpeaking = 2
 
 
 class LocalVoiceSpeaker:
@@ -22,21 +24,35 @@ class LocalVoiceSpeaker:
         self._purge_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._voice_obj = None
+        self._speaking_flag = False
+        self._last_speaking_ts: float = 0.0
+        self._lock = threading.Lock()
+
+    @property
+    def is_speaking(self) -> bool:
+        """True while SAPI is actively outputting audio plus a short acoustic tail window."""
+        if self._speaking_flag:
+            return True
+        return (time.monotonic() - self._last_speaking_ts) < 0.35
 
     def start(self) -> None:
         if not self.config.tts_enabled or self.config.tts_engine == "none":
             return
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._run_loop, name="skydive-tts", daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._run_loop, name="skydive-tts", daemon=True)
+            self._thread.start()
 
     def speak(self, text: str, *, interrupt: bool = True) -> None:
         """Queue text to speak. If interrupt=True, immediately cuts off previous utterance."""
         clean = text.strip()
         if not clean or not self.config.tts_enabled or self.config.tts_engine == "none":
             return
+        # Lazily start SAPI worker if launched with --no-tts and later enabled in the HUD!
+        if self._thread is None or not self._thread.is_alive():
+            self.start()
         if interrupt:
             self.cancel_current()
         try:
@@ -84,11 +100,20 @@ class LocalVoiceSpeaker:
             self._voice_obj = voice
             while not self._stop_event.is_set():
                 try:
-                    item = self._queue.get(timeout=0.25)
+                    speaking_now = int(voice.Status.RunningState) == SRSEIsSpeaking
+                    if speaking_now:
+                        self._last_speaking_ts = time.monotonic()
+                    self._speaking_flag = speaking_now
+                except Exception:
+                    self._speaking_flag = False
+
+                try:
+                    item = self._queue.get(timeout=0.12)
                 except queue.Empty:
                     if self._purge_event.is_set():
                         self._purge_event.clear()
                         voice.Speak("", SVSFlagsAsync | SVSFPurgeBeforeSpeak)
+                        self._speaking_flag = False
                     continue
 
                 if item is None:
@@ -96,12 +121,15 @@ class LocalVoiceSpeaker:
                 if item == "":
                     self._purge_event.clear()
                     voice.Speak("", SVSFlagsAsync | SVSFPurgeBeforeSpeak)
+                    self._speaking_flag = False
                     continue
 
                 flags = SVSFlagsAsync
                 if self._purge_event.is_set():
                     self._purge_event.clear()
                     flags |= SVSFPurgeBeforeSpeak
+                self._speaking_flag = True
+                self._last_speaking_ts = time.monotonic()
                 voice.Speak(item, flags)
         except Exception:
             pass

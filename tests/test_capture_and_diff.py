@@ -40,6 +40,22 @@ def test_live_screen_stream_captures_scales_and_wipes_on_stop() -> None:
     time.sleep(0.25)
     latest = stream.latest_frame(max_age_s=1.0)
     assert latest.image.size == (vdesk.width, vdesk.height)
+
+    # Zooming while stream is running must NEVER return a stale pre-zoom frame
+    zoomed_mapper = stream.set_zoom_region(850, 850, 1000, 1000)
+    zoomed_frame = stream.latest_frame(max_age_s=0.5)
+    assert zoomed_frame.region == zoomed_mapper.capture_region
+    assert zoomed_frame.image.size == (
+        zoomed_mapper.capture_region.width,
+        zoomed_mapper.capture_region.height,
+    )
+
+    # Resetting zoom must immediately return a full-desktop frame, not the stale zoomed crop
+    stream.reset_zoom()
+    restored_frame = stream.latest_frame(max_age_s=0.5)
+    assert restored_frame.region == vdesk
+    assert restored_frame.image.size == (vdesk.width, vdesk.height)
+
     stream.stop()
     assert len(stream._frames) == 0
     assert stream._last_thumb is None

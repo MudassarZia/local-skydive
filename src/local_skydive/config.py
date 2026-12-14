@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 from pathlib import Path
 from typing import Literal
@@ -257,6 +259,7 @@ class VoiceConfig(BaseModel):
     tts_enabled: bool = True
     tts_engine: Literal["auto", "kokoro", "sapi", "none"] = "auto"
     tts_rate: int = 2  # Windows SAPI speech rate (-10..10)
+    tts_echo_guard: bool = True  # Raise VAD threshold while SAPI speaks to avoid self-echo loops
 
 
 class ControlConfig(BaseModel):
@@ -271,12 +274,15 @@ class AppConfig(BaseModel):
     """Top-level configuration for Local Skydive."""
 
     active_profile: str = "qwen4-35b-a3b"
+    initial_mode: Literal["act", "guide"] = "act"
     llama_server_bin: str = ".runtime/llama-cpp/llama-server.exe"
     server_host: str = "127.0.0.1"
     server_port: int = 8092
     ollama_base_url: str = "http://127.0.0.1:11434/v1"
     max_steps_per_task: int = Field(default=25, ge=1, le=100)
     store_raw_media: bool = False  # Privacy invariant: never persist frames/audio
+    custom_instructions: str = ""  # Optional persistent behavioral rules (matches OpenAI Skydive)
+    invoke_hotkey: str = "ctrl+alt+space"  # Global shortcut to summon/focus HUD command input
     theme: ThemeConfig = Field(default_factory=ThemeConfig)
     safety: SafetyConfig = Field(default_factory=SafetyConfig)
     vision: VisionConfig = Field(default_factory=VisionConfig)
@@ -290,10 +296,79 @@ class AppConfig(BaseModel):
 
     @property
     def api_base_url(self) -> str:
-        if self.current_profile.backend == "ollama":
+        return self.api_base_url_for(self.current_profile)
+
+    def api_base_url_for(self, profile: ModelProfile) -> str:
+        if profile.backend == "ollama":
             return self.ollama_base_url
         return f"http://{self.server_host}:{self.server_port}/v1"
 
     def resolve_llama_server(self, root: Path = PROJECT_ROOT) -> Path:
         p = Path(self.llama_server_bin)
         return p if p.is_absolute() else (root / p)
+
+    def to_user_preferences(self) -> dict[str, object]:
+        """Serialize strictly non-media text preferences for persistence across restarts."""
+        return {
+            "active_profile": self.active_profile,
+            "theme_name": self.theme.name,
+            "pointer_speed": self.control.pointer_speed,
+            "confirm_high_stakes": self.safety.confirm_high_stakes,
+            "block_terminals": self.safety.block_terminals,
+            "tts_enabled": self.voice.tts_enabled,
+            "custom_instructions": self.custom_instructions,
+        }
+
+    def apply_user_preferences(self, prefs: dict[str, object]) -> None:
+        """Apply persisted text preferences defensively without failing on unknown/corrupt fields."""
+        prof = prefs.get("active_profile")
+        if isinstance(prof, str) and prof in self.profiles:
+            self.active_profile = prof
+        tname = prefs.get("theme_name")
+        if isinstance(tname, str) and tname in PRESET_THEMES:
+            self.theme = PRESET_THEMES[tname]
+        speed = prefs.get("pointer_speed")
+        if isinstance(speed, (int, float)) and 0.3 <= float(speed) <= 4.0:
+            self.control.pointer_speed = float(speed)
+        if isinstance(prefs.get("confirm_high_stakes"), bool):
+            self.safety.confirm_high_stakes = bool(prefs["confirm_high_stakes"])
+        if isinstance(prefs.get("block_terminals"), bool):
+            self.safety.block_terminals = bool(prefs["block_terminals"])
+        if isinstance(prefs.get("tts_enabled"), bool):
+            self.voice.tts_enabled = bool(prefs["tts_enabled"])
+        ci = prefs.get("custom_instructions")
+        if isinstance(ci, str):
+            self.custom_instructions = ci[:1000]
+
+
+def default_settings_path() -> Path:
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        return Path(appdata) / "LocalSkydive" / "settings.json"
+    return Path.home() / ".local-skydive" / "settings.json"
+
+
+def load_user_preferences(config: AppConfig, path: Path | None = None) -> bool:
+    """Load saved text preferences into `config` if present. Returns True if loaded."""
+    target = path or default_settings_path()
+    if not target.exists():
+        return False
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            config.apply_user_preferences(raw)
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def save_user_preferences(config: AppConfig, path: Path | None = None) -> bool:
+    """Persist strictly text preferences (zero media) to disk."""
+    target = path or default_settings_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(config.to_user_preferences(), indent=2), encoding="utf-8")
+        return True
+    except Exception:
+        return False

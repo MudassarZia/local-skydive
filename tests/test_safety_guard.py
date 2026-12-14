@@ -78,3 +78,34 @@ def test_passive_actions_and_terminal_opt_out() -> None:
     # Passive zoom is always allowed
     zoom = ActionSpec(type=ActionType.ZOOM_REGION, x=100, y=100, end_x=500, end_y=500)
     assert guard.evaluate(zoom, WindowContext(pid=1, process_name="consent.exe", is_elevated=True)).verdict == SafetyVerdict.ALLOW
+
+
+def test_target_window_under_cursor_and_embedded_newline_protection() -> None:
+    guard = SafetyGuard(SafetyConfig(), own_pid=4242)
+    notepad = WindowContext(hwnd=10, pid=200, process_name="notepad.exe", title="Notes")
+    click = ActionSpec(type=ActionType.CLICK, x=500, y=500, target_description="Checkbox")
+
+    # Clicking Local Skydive's own HUD while Notepad is focused must still be hard-blocked!
+    own_hud = WindowContext(hwnd=20, pid=4242, process_name="python.exe", title="Local Skydive")
+    d_self = guard.evaluate(click, notepad, target_window=own_hud)
+    assert d_self.verdict == SafetyVerdict.BLOCK
+    assert d_self.rule_id == "block_self_modification"
+
+    # Clicking an unfocused Windows Terminal while Notepad is focused must still be blocked!
+    bg_term = WindowContext(hwnd=30, pid=300, process_name="WindowsTerminal.exe", title="PowerShell")
+    d_term = guard.evaluate(click, notepad, target_window=bg_term)
+    assert d_term.verdict == SafetyVerdict.BLOCK
+    assert d_term.rule_id == "block_terminal"
+
+    # Clicking an unfocused Bitwarden window must still require confirmation!
+    bg_bw = WindowContext(hwnd=40, pid=400, process_name="Bitwarden.exe", title="Bitwarden")
+    d_bw = guard.evaluate(click, notepad, target_window=bg_bw)
+    assert d_bw.verdict == SafetyVerdict.CONFIRM
+    assert d_bw.rule_id == "confirm_password_manager"
+
+    # Embedded newline in communication app bypasses press_enter=False -> must CONFIRM!
+    discord = WindowContext(hwnd=50, pid=500, process_name="Discord.exe", title="#general - Discord")
+    nl_type = ActionSpec(type=ActionType.TYPE_TEXT, text="hello everyone\n", press_enter=False)
+    d_nl = guard.evaluate(nl_type, discord)
+    assert d_nl.verdict == SafetyVerdict.CONFIRM
+    assert d_nl.rule_id == "confirm_comm_send"

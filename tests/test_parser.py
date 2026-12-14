@@ -62,3 +62,21 @@ def test_malformed_or_empty_output_falls_back_gracefully() -> None:
     empty = parse_agent_turn("")
     assert empty.status == "needs_user"
     assert empty.actions == []
+
+
+def test_malformed_numeric_and_scalar_collection_fields_never_crash() -> None:
+    turn1 = parse_agent_turn('{"actions":[{"type":"click","x":true,"y":"500","clicks":"two"}]}')
+    assert len(turn1.actions) == 1
+    assert turn1.actions[0].x is None
+    assert turn1.actions[0].y == 500.0
+    assert turn1.actions[0].clicks == 1
+
+    turn2 = parse_agent_turn('{"actions":[{"type":"scroll","delta_y":"down","delta_x":"-3.6"}]}')
+    assert len(turn2.actions) == 1
+    assert turn2.actions[0].delta_y == 0
+    assert turn2.actions[0].delta_x == -4
+
+    turn3 = parse_agent_turn('{"annotations": 123, "actions": 456, "status": "done"}')
+    assert turn3.annotations == []
+    assert turn3.actions == []
+    assert turn3.status == "done"

@@ -73,10 +73,19 @@ class VLMClient:
         timeout_s: float = 90.0,
     ) -> VLMResult:
         """Synchronously stream tokens (safe inside worker thread) with instant cancellation."""
-        url = self.config.api_base_url.rstrip("/") + "/chat/completions"
-        payload = self.build_payload(messages, profile=profile, stream=True)
+        prof = profile or self.config.current_profile
+        url = self.config.api_base_url_for(prof).rstrip("/") + "/chat/completions"
+        payload = self.build_payload(messages, profile=prof, stream=True)
 
         t_start = time.perf_counter()
+        if cancel_event is not None and cancel_event.is_set():
+            return VLMResult(
+                content="",
+                reasoning="",
+                metrics=InferenceMetrics(ttft_ms=0.0, total_ms=0.0, completion_tokens=0, tokens_per_sec=0.0),
+                cancelled=True,
+            )
+
         t_first: float | None = None
         content_chunks: list[str] = []
         reasoning_chunks: list[str] = []
@@ -84,15 +93,30 @@ class VLMClient:
         cancelled = False
 
         timeout = httpx.Timeout(connect=10.0, read=timeout_s, write=30.0, pool=10.0)
-        with (
-            httpx.Client(timeout=timeout) as client,
-            client.stream(
+        done_event = threading.Event()
+        client = httpx.Client(timeout=timeout)
+        watcher: threading.Thread | None = None
+        if cancel_event is not None:
+            def _watch_cancel() -> None:
+                while not done_event.is_set():
+                    if cancel_event.is_set():
+                        try:
+                            client.close()
+                        except Exception:
+                            pass
+                        return
+                    done_event.wait(0.03)
+
+            watcher = threading.Thread(target=_watch_cancel, name="skydive-vlm-cancel", daemon=True)
+            watcher.start()
+
+        try:
+            with client.stream(
                 "POST",
                 url,
                 json=payload,
                 headers={"Authorization": "Bearer local-skydive"},
-            ) as resp,
-        ):
+            ) as resp:
                 resp.raise_for_status()
                 for raw_line in resp.iter_lines():
                     if cancel_event is not None and cancel_event.is_set():
@@ -130,6 +154,19 @@ class VLMClient:
                     timings = chunk.get("timings")
                     if isinstance(timings, dict) and timings.get("predicted_n"):
                         token_count = max(token_count, int(timings["predicted_n"]))
+        except Exception:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+            else:
+                raise
+        finally:
+            done_event.set()
+            try:
+                client.close()
+            except Exception:
+                pass
+            if watcher is not None and watcher.is_alive():
+                watcher.join(timeout=0.5)
 
         t_end = time.perf_counter()
         total_ms = (t_end - t_start) * 1000.0
