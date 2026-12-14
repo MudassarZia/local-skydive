@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 import time
+from collections import deque
 from ctypes import wintypes
 
 from local_skydive.models import WindowContext
@@ -256,8 +257,8 @@ def _create_uia_client(timeout_ms: int = 150):
     )
 
 
-def get_uia_element_name_at_point(px: int, py: int, timeout_ms: int = 150) -> str:
-    """Best-effort, timeout-bounded UI Automation element name beneath physical point (px, py)."""
+def get_uia_element_at_point(px: int, py: int, timeout_ms: int = 150) -> dict[str, object] | None:
+    """Best-effort, timeout-bounded UI Automation element metadata & rect beneath (px, py)."""
     try:
         import comtypes
 
@@ -266,38 +267,73 @@ def get_uia_element_name_at_point(px: int, py: int, timeout_ms: int = 150) -> st
             uia = _create_uia_client(timeout_ms=timeout_ms)
             elem = uia.ElementFromPoint(wintypes.POINT(int(px), int(py)))
             if not elem:
-                return ""
-            name = str(elem.CurrentName or "").strip()
-            if name:
-                return name[:120]
-            # Walk up to 2 ancestor controls (e.g. icon/span inside a Button/MenuItem)
+                return None
+
+            def _extract(node) -> dict[str, object] | None:
+                try:
+                    name = str(node.CurrentName or "").strip()
+                except Exception:
+                    name = ""
+                try:
+                    ctype = int(node.CurrentControlType)
+                except Exception:
+                    ctype = 0
+                try:
+                    r = node.CurrentBoundingRectangle
+                    rect = (int(r.left), int(r.top), int(r.right), int(r.bottom))
+                except Exception:
+                    rect = (0, 0, 0, 0)
+                if rect[2] <= rect[0] or rect[3] <= rect[1]:
+                    return None
+                return {
+                    "name": name[:120],
+                    "type": ctype,
+                    "cx": (rect[0] + rect[2]) // 2,
+                    "cy": (rect[1] + rect[3]) // 2,
+                    "rect": rect,
+                }
+
+            leaf = _extract(elem)
+            if leaf is not None and leaf["name"]:
+                return leaf
+
+            # Walk up to 2 non-container ancestors (e.g. icon/span inside a Button/MenuItem)
             walker = uia.ControlViewWalker
             cur = elem
             for _ in range(2):
                 parent = walker.GetParentElement(cur)
                 if not parent:
                     break
-                try:
-                    ctype = int(parent.CurrentControlType)
-                except Exception:
-                    ctype = 0
-                if ctype in _UIA_CONTAINER_TYPES:
+                pinfo = _extract(parent)
+                if pinfo is None:
+                    cur = parent
+                    continue
+                if int(pinfo["type"]) in _UIA_CONTAINER_TYPES:
                     break
-                pname = str(parent.CurrentName or "").strip()
-                if pname:
-                    return pname[:120]
+                if pinfo["name"]:
+                    return pinfo
+                if leaf is None:
+                    leaf = pinfo
                 cur = parent
-            return ""
+            return leaf
         finally:
             comtypes.CoUninitialize()
     except Exception:
+        return None
+
+
+def get_uia_element_name_at_point(px: int, py: int, timeout_ms: int = 150) -> str:
+    """Best-effort, timeout-bounded UI Automation element name beneath physical point (px, py)."""
+    info = get_uia_element_at_point(px, py, timeout_ms=timeout_ms)
+    if not info:
         return ""
+    return str(info.get("name", "") or "").strip()
 
 
 def _try_collect_uia_elements(
-    hwnd: int, timeout_ms: int = 150, limit: int = 35
+    hwnd: int, timeout_ms: int = 150, limit: int = 45
 ) -> list[dict[str, object]]:
-    """Best-effort, strictly time-bounded Windows UI Automation interactive element list."""
+    """Best-effort, strictly time-bounded BFS Windows UI Automation interactive element list."""
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     results: list[dict[str, object]] = []
     try:
@@ -309,12 +345,12 @@ def _try_collect_uia_elements(
             root = uia.ElementFromHandle(hwnd)
             if not root:
                 return []
-            # Walk shallow tree via TreeWalker with strict deadline so real-time loop never stalls
+            # Walk shallow-to-deep via BFS TreeWalker with strict deadline so real-time loop never stalls
             walker = uia.ControlViewWalker
-            stack = [(root, 0)]
-            while stack and len(results) < limit and time.monotonic() < deadline:
-                elem, depth = stack.pop()
-                if depth > 4:
+            queue = deque([(root, 0)])
+            while queue and len(results) < limit and time.monotonic() < deadline:
+                elem, depth = queue.popleft()
+                if depth > 7:
                     continue
                 try:
                     name = (elem.CurrentName or "").strip()
@@ -342,12 +378,13 @@ def _try_collect_uia_elements(
                                     "rect": (int(r.left), int(r.top), int(r.right), int(r.bottom)),
                                 }
                             )
-                    child = walker.GetFirstChildElement(elem)
-                    siblings = []
-                    while child and len(siblings) < 25 and time.monotonic() < deadline:
-                        siblings.append((child, depth + 1))
-                        child = walker.GetNextSiblingElement(child)
-                    stack.extend(reversed(siblings))
+                    if depth < 7:
+                        child = walker.GetFirstChildElement(elem)
+                        sibling_count = 0
+                        while child and sibling_count < 35 and time.monotonic() < deadline:
+                            queue.append((child, depth + 1))
+                            sibling_count += 1
+                            child = walker.GetNextSiblingElement(child)
                 except Exception:
                     continue
         finally:

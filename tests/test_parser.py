@@ -80,3 +80,29 @@ def test_malformed_numeric_and_scalar_collection_fields_never_crash() -> None:
     assert turn3.annotations == []
     assert turn3.actions == []
     assert turn3.status == "done"
+
+
+def test_parses_open_app_aliases_and_precise_annotation_flag() -> None:
+    raw = """{
+      "thought": "Launching Mail and highlighting icon",
+      "actions": [
+        {"type": "open_app", "text": "Mail"},
+        {"type": "launch_app", "app": "Notepad"},
+        {"type": "open", "app_name": "Calculator"}
+      ],
+      "annotations": [
+        {"kind": "box", "x": 100, "y": 100, "x2": 200, "y2": 200, "text": "Inbox", "precise": true}
+      ],
+      "speech": "",
+      "status": "continue"
+    }"""
+    turn = parse_agent_turn(raw)
+    assert turn.speech == ""
+    assert [(a.type, a.text) for a in turn.actions] == [
+        (ActionType.OPEN_APP, "Mail"),
+        (ActionType.OPEN_APP, "Notepad"),
+        (ActionType.OPEN_APP, "Calculator"),
+    ]
+    assert len(turn.annotations) == 1
+    assert turn.annotations[0].precise is True
+

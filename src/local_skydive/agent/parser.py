@@ -126,6 +126,7 @@ def _parse_annotation(raw: object) -> AnnotationSpec | None:
         text=str(raw.get("text", "") or ""),
         color=str(raw["color"]) if raw.get("color") else None,
         duration_ms=duration_ms,
+        precise=bool(raw.get("precise", False)),
     )
 
 
@@ -141,6 +142,12 @@ def _parse_action(raw: object) -> ActionSpec | None:
         "press": "hotkey",
         "key": "hotkey",
         "key_combo": "hotkey",
+        "open_app": "open_app",
+        "launch_app": "open_app",
+        "launch": "open_app",
+        "start_app": "open_app",
+        "open": "open_app",
+        "run_app": "open_app",
         "zoom": "zoom_region",
         "finish": "done",
         "complete": "done",
@@ -184,6 +191,9 @@ def _parse_action(raw: object) -> ActionSpec | None:
         seconds = 0.5
 
     keys_val = raw.get("keys", raw.get("key", []))
+    text_val = raw.get("text", "")
+    if atype == ActionType.OPEN_APP and not text_val:
+        text_val = raw.get("app", raw.get("app_name", raw.get("name", "")))
     return ActionSpec(
         type=atype,
         x=x,
@@ -194,7 +204,7 @@ def _parse_action(raw: object) -> ActionSpec | None:
         clicks=clicks,
         delta_x=_parse_int(raw.get("delta_x", 0), 0, lo=-50, hi=50),
         delta_y=_parse_int(raw.get("delta_y", 0), 0, lo=-50, hi=50),
-        text=str(raw.get("text", "") or ""),
+        text=str(text_val or ""),
         press_enter=bool(raw.get("press_enter", False)),
         keys=keys_val,  # validator normalizes str or list
         seconds=seconds,

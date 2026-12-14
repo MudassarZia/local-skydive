@@ -7,6 +7,12 @@ import re
 from collections.abc import Sequence
 
 from local_skydive.config import SafetyConfig
+from local_skydive.control.app_launcher import (
+    has_unsafe_launch_syntax,
+    is_blocked_security_app_reference,
+    is_terminal_app_reference,
+    sanitize_app_query,
+)
 from local_skydive.models import (
     ActionSpec,
     ActionType,
@@ -119,6 +125,116 @@ POINTER_ACTION_TYPES: frozenset[ActionType] = frozenset(
     }
 )
 
+# Canonical aliases for key chords used in global Windows OS shell shortcut detection
+_KEY_CANONICAL_MAP: dict[str, str] = {
+    "win": "win",
+    "lwin": "win",
+    "rwin": "win",
+    "win_l": "win",
+    "win_r": "win",
+    "left_win": "win",
+    "right_win": "win",
+    "win_key": "win",
+    "windows": "win",
+    "windows_l": "win",
+    "windows_r": "win",
+    "left_windows": "win",
+    "right_windows": "win",
+    "windows_key": "win",
+    "super": "win",
+    "super_l": "win",
+    "super_r": "win",
+    "left_super": "win",
+    "right_super": "win",
+    "super_key": "win",
+    "cmd": "win",
+    "cmd_l": "win",
+    "cmd_r": "win",
+    "left_cmd": "win",
+    "right_cmd": "win",
+    "command": "win",
+    "command_l": "win",
+    "command_r": "win",
+    "left_command": "win",
+    "right_command": "win",
+    "meta": "win",
+    "meta_l": "win",
+    "meta_r": "win",
+    "left_meta": "win",
+    "right_meta": "win",
+    "alt": "alt",
+    "lalt": "alt",
+    "ralt": "alt",
+    "alt_l": "alt",
+    "alt_r": "alt",
+    "left_alt": "alt",
+    "right_alt": "alt",
+    "menu": "alt",
+    "option": "alt",
+    "opt": "alt",
+    "option_l": "alt",
+    "option_r": "alt",
+    "left_option": "alt",
+    "right_option": "alt",
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "lctrl": "ctrl",
+    "rctrl": "ctrl",
+    "ctrl_l": "ctrl",
+    "ctrl_r": "ctrl",
+    "control_l": "ctrl",
+    "control_r": "ctrl",
+    "left_ctrl": "ctrl",
+    "right_ctrl": "ctrl",
+    "left_control": "ctrl",
+    "right_control": "ctrl",
+    "shift": "shift",
+    "lshift": "shift",
+    "rshift": "shift",
+    "shift_l": "shift",
+    "shift_r": "shift",
+    "left_shift": "shift",
+    "right_shift": "shift",
+}
+
+# Pure OS-shell launcher/switcher hotkeys intercepted by Windows Shell / DWM rather than the foreground app.
+# These never type into a focused terminal or modify Local Skydive's HUD, so having PowerShell or the HUD
+# in the foreground must NOT block opening Start, Search, Settings, Explorer, or switching windows.
+GLOBAL_SHELL_HOTKEYS: frozenset[frozenset[str]] = frozenset(
+    {
+        frozenset({"win"}),
+        frozenset({"win", "s"}),
+        frozenset({"win", "q"}),
+        frozenset({"win", "e"}),
+        frozenset({"win", "i"}),
+        frozenset({"win", "d"}),
+        frozenset({"win", "tab"}),
+        frozenset({"alt", "tab"}),
+        frozenset({"alt", "shift", "tab"}),
+        frozenset({"win", "a"}),
+        frozenset({"win", "n"}),
+        frozenset({"win", "shift", "s"}),
+        *(frozenset({"win", str(n)}) for n in range(1, 10)),
+    }
+)
+
+
+def canonicalize_hotkey(keys: Sequence[str]) -> frozenset[str]:
+    out: set[str] = set()
+    for k in keys:
+        norm = k.strip().lower().replace("-", "_").replace(" ", "_")
+        if not norm:
+            continue
+        out.add(_KEY_CANONICAL_MAP.get(norm, norm))
+    return frozenset(out)
+
+
+def is_global_shell_hotkey(action: ActionSpec) -> bool:
+    """Return True if `action` is a benign Windows OS-shell launcher/switcher chord."""
+    if action.type != ActionType.HOTKEY or not action.keys:
+        return False
+    return canonicalize_hotkey(action.keys) in GLOBAL_SHELL_HOTKEYS
+
 
 def _has_window_identity(win: WindowContext | None) -> bool:
     return win is not None and (win.hwnd > 0 or win.pid > 0 or bool(win.process_name.strip()))
@@ -155,6 +271,29 @@ class SafetyGuard:
 
         if action.type in PASSIVE_ACTION_TYPES:
             return SafetyDecision(verdict=SafetyVerdict.ALLOW, reason="Passive non-mutating action")
+
+        # Always evaluate native app-launch requests against app-level policy (never falsely blocked
+        # just because PowerShell or Local Skydive's HUD happens to be the current foreground window).
+        if action.type == ActionType.OPEN_APP:
+            fg_sec = self._check_elevated_security(window)
+            if fg_sec is not None:
+                return fg_sec
+            return self._evaluate_open_app(action)
+
+        # Pure OS-shell launcher/switcher shortcuts (Win, Win+S, Alt+Tab, Win+E, etc.) are handled by
+        # Windows Shell rather than the foreground terminal or HUD, while UAC dialogs still hard-block.
+        if is_global_shell_hotkey(action):
+            fg_sec = self._check_elevated_security(window)
+            if fg_sec is not None:
+                return fg_sec
+            if self.config.confirm_high_stakes and action.risk_hint == "high":
+                return SafetyDecision(
+                    verdict=SafetyVerdict.CONFIRM,
+                    rule_id="confirm_model_high_risk",
+                    reason="Action flagged as high-stakes by model.",
+                    requires_summary=action.target_description or f"Execute {action.type.value}?",
+                )
+            return SafetyDecision(verdict=SafetyVerdict.ALLOW, reason="Windows OS shell shortcut")
 
         is_coord_pointer = (
             action.type in POINTER_ACTION_TYPES
@@ -195,6 +334,59 @@ class SafetyGuard:
         if confirm_decision is not None:
             return confirm_decision
         return SafetyDecision(verdict=SafetyVerdict.ALLOW, reason="Passed safety checks")
+
+    def _evaluate_open_app(self, action: ActionSpec) -> SafetyDecision:
+        raw_name = (action.text or "").strip()
+        if not raw_name or has_unsafe_launch_syntax(raw_name):
+            return SafetyDecision(
+                verdict=SafetyVerdict.BLOCK,
+                rule_id="block_unsafe_app_launch",
+                reason=f"Blocked invalid or unsafe app launch target ({raw_name!r}).",
+            )
+        clean = sanitize_app_query(raw_name)
+        low = clean.lower()
+
+        if self.config.block_self_modification and ("skydive" in low or "local-skydive" in low):
+            return SafetyDecision(
+                verdict=SafetyVerdict.BLOCK,
+                rule_id="block_self_modification",
+                reason="Blocked launching or modifying Local Skydive itself.",
+            )
+
+        if self.config.block_elevated_security_dialogs and is_blocked_security_app_reference(clean):
+            return SafetyDecision(
+                verdict=SafetyVerdict.BLOCK,
+                rule_id="block_security_process",
+                reason=f"Blocked launching restricted Windows security/admin tool ({clean}).",
+            )
+
+        if self.config.block_terminals and is_terminal_app_reference(clean):
+            return SafetyDecision(
+                verdict=SafetyVerdict.BLOCK,
+                rule_id="block_terminal",
+                reason=(
+                    f"Blocked launching terminal application ({clean}). "
+                    "Disable 'Block Terminals' in settings if you explicitly want CLI automation."
+                ),
+            )
+
+        if self.config.confirm_high_stakes:
+            if any(pm in low for pm in ("bitwarden", "1password", "keepass")):
+                return SafetyDecision(
+                    verdict=SafetyVerdict.CONFIRM,
+                    rule_id="confirm_password_manager",
+                    reason=f"Opening password manager ({clean}).",
+                    requires_summary=f"Open {clean}?",
+                )
+            if action.risk_hint == "high":
+                return SafetyDecision(
+                    verdict=SafetyVerdict.CONFIRM,
+                    rule_id="confirm_model_high_risk",
+                    reason="Action flagged as high-stakes by model.",
+                    requires_summary=action.target_description or f"Open {clean}?",
+                )
+
+        return SafetyDecision(verdict=SafetyVerdict.ALLOW, reason="Passed app launch safety checks")
 
     def _check_elevated_security(self, window: WindowContext) -> SafetyDecision | None:
         if not self.config.block_elevated_security_dialogs:

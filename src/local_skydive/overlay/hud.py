@@ -214,11 +214,17 @@ class SkydiveHudPill(QWidget):
 
         self._chk_terminals = QCheckBox("Block Terminals")
         self._chk_terminals.setChecked(config.safety.block_terminals)
+        self._chk_terminals.setToolTip(
+            "Prevent typing or clicking inside terminal windows (Win key and opening normal apps still work)"
+        )
         self._chk_terminals.toggled.connect(lambda v: self.safety_option_changed.emit("block_terminals", v))
         opts_row.addWidget(self._chk_terminals)
 
         self._chk_tts = QCheckBox("Voice TTS")
         self._chk_tts.setChecked(config.voice.tts_enabled)
+        self._chk_tts.setToolTip(
+            "Speak only when answering a question, confirming, or needing input (silent during normal tasks)"
+        )
         self._chk_tts.toggled.connect(lambda v: self.safety_option_changed.emit("tts_enabled", v))
         opts_row.addWidget(self._chk_tts)
 

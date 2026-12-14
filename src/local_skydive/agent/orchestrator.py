@@ -13,9 +13,11 @@ from local_skydive.agent.parser import parse_agent_turn
 from local_skydive.agent.prompts import build_observation_user_message, build_system_prompt
 from local_skydive.backend.vlm_client import InferenceMetrics, VLMClient
 from local_skydive.config import AppConfig
+from local_skydive.control.app_launcher import LaunchResult, launch_windows_app
 from local_skydive.control.win32_input import Win32Controller
 from local_skydive.control.window_info import (
     get_foreground_window_context,
+    get_uia_element_at_point,
     get_uia_element_name_at_point,
     get_window_context_at_point,
     restore_foreground_window,
@@ -31,7 +33,8 @@ from local_skydive.models import (
     SessionState,
     WindowContext,
 )
-from local_skydive.safety.guard import SafetyGuard
+from local_skydive.safety.guard import SafetyGuard, is_global_shell_hotkey
+from local_skydive.vision.annotations import refine_annotations
 from local_skydive.vision.capture import ScreenStream
 from local_skydive.vision.coordinates import CoordinateMapper
 
@@ -146,7 +149,9 @@ class SkydiveOrchestrator:
         window_provider: Callable[..., WindowContext] | None = None,
         point_window_provider: Callable[[int, int], WindowContext] | None = None,
         point_element_provider: Callable[[int, int], str] | None = None,
+        point_element_info_provider: Callable[[int, int], dict[str, object] | None] | None = None,
         window_focus_restorer: Callable[[int], bool] | None = None,
+        app_launcher: Callable[[str, bool], LaunchResult] | None = None,
     ) -> None:
         self.config = config
         self.screen = screen
@@ -160,8 +165,16 @@ class SkydiveOrchestrator:
         self._point_element_provider = point_element_provider or (
             None if window_provider is not None else get_uia_element_name_at_point
         )
+        self._point_element_info_provider = point_element_info_provider or (
+            None if window_provider is not None else get_uia_element_at_point
+        )
         self._window_focus_restorer = window_focus_restorer or (
             None if window_provider is not None else restore_foreground_window
+        )
+        self._app_launcher = app_launcher or (
+            lambda query, block_terminals: launch_windows_app(
+                query, block_terminals=block_terminals
+            )
         )
 
         self._mode: InteractionMode = InteractionMode(config.initial_mode)
@@ -404,6 +417,40 @@ class SkydiveOrchestrator:
         while time.monotonic() < deadline and not self._is_interrupted():
             time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
 
+    def _wait_for_foreground_change(
+        self, prev_hwnd: int, *, max_wait_s: float = 1.0, settle_after_s: float = 0.08
+    ) -> bool:
+        """Wait interruptibly until a newly opened window or shell menu takes foreground focus."""
+        if prev_hwnd <= 0:
+            self._interruptible_sleep(min(0.18, max_wait_s))
+            return False
+        deadline = time.monotonic() + max(0.05, max_wait_s)
+        while time.monotonic() < deadline and not self._is_interrupted():
+            try:
+                cur = self._window_provider(include_uia=False)
+                if cur.hwnd > 0 and cur.hwnd != prev_hwnd:
+                    if settle_after_s > 0:
+                        self._interruptible_sleep(settle_after_s)
+                    return True
+            except Exception:
+                pass
+            self._interruptible_sleep(0.03)
+        return False
+
+    @staticmethod
+    def _concise_block_speech(decision: SafetyDecision) -> str:
+        """Keep spoken safety alerts brief while full diagnostics remain in the HUD log."""
+        if decision.rule_id == "block_terminal":
+            return "Blocked by safety: terminal window is protected."
+        if decision.rule_id == "block_self_modification":
+            return "Blocked by safety: Skydive controls are protected."
+        if decision.rule_id in {"block_security_process", "block_elevated_uac"}:
+            return "Blocked by safety: Windows security dialog is protected."
+        if decision.rule_id == "block_destructive_command":
+            return "Blocked by safety: destructive command."
+        first_sentence = decision.reason.split(".")[0].strip()
+        return f"Blocked: {first_sentence[:90]}." if first_sentence else "Action blocked by safety."
+
     def _set_state(self, state: SessionState, detail: str = "") -> None:
         with self._state_lock:
             self._state = state
@@ -532,6 +579,7 @@ class SkydiveOrchestrator:
         current_goal = goal
         consecutive_zooms = 0
         total_zooms = 0
+        consecutive_launch_failures = 0
         steps_done = 0
         last_speech = ""
         with self._state_lock:
@@ -652,12 +700,23 @@ class SkydiveOrchestrator:
                     f"{turn.thought or turn.speech or '(no summary)'}"
                 )
 
-                # 3. ANNOTATE & SPEAK immediately
-                if turn.annotations and self.callbacks.on_annotations:
-                    self.callbacks.on_annotations(turn.annotations, mapper)
-                if turn.speech:
-                    last_speech = turn.speech.strip()
-                    self._emit_speech(turn.speech)
+                # 3. Prepare refined annotations & deferred speech
+                refined_annotations = refine_annotations(
+                    turn.annotations,
+                    mapper,
+                    window,
+                    point_element_info_provider=self._point_element_info_provider,
+                )
+                annotations_emitted = False
+
+                def _emit_turn_annotations(
+                    anns: list[AnnotationSpec] = refined_annotations,
+                    cur_mapper: CoordinateMapper = mapper,
+                ) -> None:
+                    nonlocal annotations_emitted
+                    if not annotations_emitted and anns and self.callbacks.on_annotations:
+                        self.callbacks.on_annotations(anns, cur_mapper)
+                        annotations_emitted = True
 
                 # In GUIDE mode, never execute mutating OS input—only allow zoom/clear/done
                 actions = turn.actions
@@ -675,17 +734,39 @@ class SkydiveOrchestrator:
                         }
                     ]
 
+                # Stay silent during intermediate autonomous working steps in ACT mode even if
+                # a quantized model emits play-by-play narration on a continuing turn.
+                has_working_actions = any(
+                    a.type not in {ActionType.DONE, ActionType.ASK_USER, ActionType.CLEAR_ANNOTATIONS}
+                    for a in actions
+                )
+                pending_speech = turn.speech.strip()
+                if (
+                    self._mode == InteractionMode.ACT
+                    and turn.status == "continue"
+                    and has_working_actions
+                ):
+                    pending_speech = ""
+
+                if not actions:
+                    _emit_turn_annotations()
+
                 # 4. ACT: Evaluate every action via SafetyGuard and execute sequentially
                 mutated = False
                 should_stop = False
-                for action in actions:
+                turn_blocked = False
+                launch_failed_this_turn = False
+                for idx, action in enumerate(actions):
                     if self._is_interrupted():
                         break
 
                     if action.type == ActionType.DONE:
-                        should_stop = True
+                        _emit_turn_annotations()
+                        if not launch_failed_this_turn:
+                            should_stop = True
                         break
                     if action.type == ActionType.ASK_USER:
+                        _emit_turn_annotations()
                         should_stop = True
                         break
                     if action.type == ActionType.CLEAR_ANNOTATIONS:
@@ -693,6 +774,7 @@ class SkydiveOrchestrator:
                             self.callbacks.on_clear_annotations()
                         continue
                     if action.type == ActionType.ZOOM_REGION:
+                        _emit_turn_annotations()
                         if (
                             action.x is not None
                             and action.y is not None
@@ -719,6 +801,7 @@ class SkydiveOrchestrator:
                             break  # Re-capture zoomed image immediately on next step
                         continue
                     if action.type == ActionType.RESET_ZOOM:
+                        _emit_turn_annotations()
                         consecutive_zooms = 0
                         self.screen.reset_zoom()
                         history.append("Reset zoom to full desktop")
@@ -771,12 +854,17 @@ class SkydiveOrchestrator:
                     if decision.verdict == SafetyVerdict.BLOCK:
                         msg = f"Safety blocked: {decision.reason}"
                         self._emit_log(msg)
-                        self._emit_speech(msg)
+                        short_spoken = self._concise_block_speech(decision)
+                        self._emit_speech(short_spoken)
+                        last_speech = msg
+                        pending_speech = ""
                         history.append(msg)
+                        turn_blocked = True
                         should_stop = True
                         break
 
                     if decision.verdict == SafetyVerdict.CONFIRM:
+                        _emit_turn_annotations()
                         # Pause override watch while user interacts with ConfirmationCard
                         self._set_ai_acting(False)
                         approved = self._request_user_confirmation(action, decision, mapper)
@@ -785,6 +873,7 @@ class SkydiveOrchestrator:
                         if not approved:
                             msg = f"User denied: {decision.requires_summary or decision.reason}"
                             self._emit_log(msg)
+                            pending_speech = ""
                             history.append(msg)
                             should_stop = True
                             break
@@ -809,6 +898,7 @@ class SkydiveOrchestrator:
                                 f"to {live_win.title or live_win.process_name or 'target window'}."
                             )
                             self._emit_log(msg)
+                            pending_speech = ""
                             history.append(msg)
                             should_stop = True
                             break
@@ -816,11 +906,46 @@ class SkydiveOrchestrator:
                         if self._mode == InteractionMode.ACT and not self._is_interrupted():
                             self._set_ai_acting(True)
 
+                    # Action passed safety: draw turn annotations (if any) right before acting
+                    _emit_turn_annotations()
+
                     # Execute the approved action with physical human-override continuously armed
                     if not self._set_running_state(SessionState.ACTING, f"Executing {action.type.value}"):
                         break
                     if self._mode == InteractionMode.ACT and not self._is_interrupted():
                         self._set_ai_acting(True)
+
+                    has_more_actions = any(
+                        a.type not in {ActionType.DONE, ActionType.ASK_USER, ActionType.CLEAR_ANNOTATIONS}
+                        for a in actions[idx + 1 :]
+                    )
+                    if action.type == ActionType.OPEN_APP:
+                        launch_res = self._app_launcher(
+                            action.text, self.config.safety.block_terminals
+                        )
+                        if self._is_interrupted():
+                            history.append(f"Interrupted during {self._summarize_action(action)}")
+                            break
+                        if not launch_res.launched:
+                            consecutive_launch_failures += 1
+                            launch_failed_this_turn = True
+                            fail_msg = (
+                                f"open_app({action.text!r}) failed: "
+                                f"{launch_res.reason or 'app not found'}"
+                            )
+                            self._emit_log(fail_msg)
+                            history.append(fail_msg)
+                            continue
+                        consecutive_launch_failures = 0
+                        opened_name = launch_res.app_name or action.text
+                        self._emit_log(f"Opened app: {opened_name}")
+                        history.append(f"open_app({opened_name!r})")
+                        mutated = True
+                        self._wait_for_foreground_change(
+                            live_win.hwnd, max_wait_s=1.8, settle_after_s=0.25
+                        )
+                        continue
+
                     executed = self._execute_action(action, mapper)
                     if self._is_interrupted():
                         history.append(f"Interrupted during {self._summarize_action(action)}")
@@ -834,13 +959,43 @@ class SkydiveOrchestrator:
                     mutated = True
                     history.append(self._summarize_action(action))
 
+                    # Wait for OS shell / Start menu focus change before executing batched follow-up input
+                    if has_more_actions and not self._is_interrupted():
+                        clicked_shell = (
+                            action.type == ActionType.CLICK
+                            and target_win is not None
+                            and target_win.process_name.strip().lower() == "explorer.exe"
+                        )
+                        if is_global_shell_hotkey(action) or clicked_shell:
+                            self._wait_for_foreground_change(
+                                live_win.hwnd, max_wait_s=0.7, settle_after_s=0.08
+                            )
+                            continue
+
                     gap_s = self.config.control.action_gap_ms / 1000.0
                     if gap_s > 0 and not self._is_interrupted():
                         self._interruptible_sleep(gap_s)
 
+                if (
+                    pending_speech
+                    and not turn_blocked
+                    and not self._is_interrupted()
+                ):
+                    last_speech = pending_speech
+                    self._emit_speech(pending_speech)
+
                 if self._redirect_event.is_set():
                     continue
-                if should_stop or turn.status in {"done", "needs_user"} or not actions:
+                allow_retry_after_launch_fail = (
+                    launch_failed_this_turn and consecutive_launch_failures <= 1 and not turn_blocked
+                )
+                if (
+                    should_stop
+                    or (
+                        not allow_retry_after_launch_fail
+                        and (turn.status in {"done", "needs_user"} or not actions)
+                    )
+                ):
                     break
 
                 # Wait briefly for desktop animations to settle before next vision turn
@@ -995,6 +1150,8 @@ class SkydiveOrchestrator:
 
     @staticmethod
     def _summarize_action(action: ActionSpec) -> str:
+        if action.type == ActionType.OPEN_APP:
+            return f"open_app({action.text!r})"
         if action.type == ActionType.TYPE_TEXT:
             preview = action.text[:40] + ("..." if len(action.text) > 40 else "")
             return f"type_text({preview!r}, enter={action.press_enter})"

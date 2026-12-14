@@ -858,3 +858,169 @@ def test_abort_override_seeing_races_and_hud_foreground_click_and_uia_rect_preci
     assert len(ctrl6.events) == 1
     assert orch6.state == SessionState.IDLE
 
+
+def test_autonomous_open_app_and_win_key_from_powershell_silent_execution_and_block_speech() -> None:
+    from local_skydive.control.app_launcher import LaunchResult
+
+    cfg = AppConfig()
+    cfg.control.action_gap_ms = 0
+    screen = _FakeScreen(5120, 2160)
+    ctrl = _FakeController()
+
+    ps_win = WindowContext(hwnd=101, pid=50, process_name="powershell.exe", title="Windows PowerShell")
+    notepad_win = WindowContext(hwnd=202, pid=60, process_name="Notepad.exe", title="Untitled - Notepad")
+    search_win = WindowContext(hwnd=303, pid=70, process_name="SearchHost.exe", title="Search")
+    active_win = [ps_win]
+    launched_apps: list[str] = []
+
+    def fake_launcher(query: str, block_terminals: bool) -> LaunchResult:
+        launched_apps.append(query)
+        active_win[0] = notepad_win
+        return LaunchResult(launched=True, app_name="Notepad", app_id="Microsoft.WindowsNotepad!App")
+
+    # 1. User speaks "open Notepad and type thoughts" while PowerShell is foreground!
+    # Step 1 emits chatty mid-task speech on status="continue" -> suppressed (silent work!)
+    # Step 2 types thoughts silently -> zero speech, zero terminal false block!
+    spoken: list[str] = []
+    vlm = _SequenceVLM(
+        [
+            '{"thought":"Opening Notepad","speech":"Opening Notepad now.","annotations":[],"actions":[{"type":"open_app","text":"Notepad"}],"status":"continue"}',
+            '{"thought":"Typing thoughts","speech":"","annotations":[],"actions":[{"type":"type_text","text":"First thought","press_enter":false},{"type":"done"}],"status":"done"}',
+        ]
+    )
+    orch = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(on_speech=spoken.append),
+        window_provider=lambda **_: active_win[0],
+        app_launcher=fake_launcher,
+    )
+    orch.run_task("open Notepad and type a couple of thoughts", source="voice")
+    assert launched_apps == ["Notepad"]
+    assert ctrl.events == [("type_text", "First thought", False)]
+    assert spoken == []
+    assert orch.state == SessionState.IDLE
+
+    # 2. Global Win key + batched type_text while PowerShell is foreground waits for focus change!
+    active_win[0] = ps_win
+    ctrl2 = _FakeController()
+
+    class _StartSwitchingCtrl(_FakeController):
+        def hotkey(self, keys: list[str]) -> None:
+            super().hotkey(keys)
+            if keys == ["win"]:
+                active_win[0] = search_win
+
+    ctrl2 = _StartSwitchingCtrl()
+    vlm_win = _SequenceVLM(
+        [
+            '{"thought":"Press Win and search Notepad","speech":"Opening Start.","actions":[{"type":"hotkey","keys":["win"]},{"type":"type_text","text":"Notepad","press_enter":true}],"status":"done"}'
+        ]
+    )
+    spoken2: list[str] = []
+    orch2 = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_win,  # type: ignore[arg-type]
+        controller=ctrl2,  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(on_speech=spoken2.append),
+        window_provider=lambda **_: active_win[0],
+    )
+    orch2.run_task("Open Notepad via Start")
+    assert ctrl2.events == [("hotkey", ["win"]), ("type_text", "Notepad", True)]
+
+    # 3. Genuine safety block suppresses misleading pre-action speech & annotations and speaks concisely
+    active_win[0] = ps_win
+    spoken3: list[str] = []
+    drawn3 = []
+    logs3: list[str] = []
+    vlm_block = _SequenceVLM(
+        [
+            '{"speech":"Running command now.","annotations":[{"kind":"box","x":100,"y":100,"x2":200,"y2":200,"text":"CLI"}],"actions":[{"type":"type_text","text":"dir","press_enter":true}],"status":"done"}'
+        ]
+    )
+    orch3 = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_block,  # type: ignore[arg-type]
+        controller=_FakeController(),  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(
+            on_speech=spoken3.append,
+            on_annotations=lambda a, _m: drawn3.extend(a),
+            on_log=logs3.append,
+        ),
+        window_provider=lambda **_: ps_win,
+    )
+    orch3.run_task("Run dir in PowerShell")
+    assert drawn3 == []
+    assert len(spoken3) == 1
+    assert "Running command now" not in spoken3[0]
+    assert "terminal window is protected" in spoken3[0]
+    assert any("Disable 'Block Terminals' in settings" in line for line in logs3)
+
+
+def test_open_app_failure_retries_next_step_guide_blocks_open_app_and_uia_snaps_annotations() -> None:
+    from local_skydive.control.app_launcher import LaunchResult
+
+    cfg = AppConfig()
+    cfg.control.action_gap_ms = 0
+    screen = _FakeScreen(5120, 2160)
+    ctrl = _FakeController()
+    chrome = WindowContext(
+        hwnd=10,
+        pid=50,
+        process_name="chrome.exe",
+        title="Chrome",
+        ui_elements=[
+            {"name": "Start", "type": 50000, "cx": 2494, "cy": 2136, "rect": (2472, 2112, 2517, 2160)},
+        ],
+    )
+
+    # 1. If open_app("Mail") fails (no desktop mail app installed), orchestrator gives Step 2 a chance to fallback!
+    vlm_retry = _SequenceVLM(
+        [
+            '{"actions":[{"type":"open_app","text":"Mail"}],"status":"done"}',
+            '{"actions":[{"type":"click","x":500,"y":500,"target_description":"Gmail tab"},{"type":"done"}],"status":"done"}',
+        ]
+    )
+    orch = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_retry,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        window_provider=lambda **_: chrome,
+        app_launcher=lambda q, _bt: LaunchResult(launched=False, reason=f"No app matched {q!r}"),
+    )
+    orch.run_task("open my mail")
+    assert len(vlm_retry.received_messages) == 2
+    assert "open_app('Mail') failed" in str(vlm_retry.received_messages[1][1]["content"][0]["text"])
+    assert len(ctrl.events) == 1
+
+    # 2. GUIDE mode never executes open_app, and snaps annotation onto exact UIA Start button!
+    launched_in_guide: list[str] = []
+    drawn_guide = []
+    vlm_guide = _SequenceVLM(
+        [
+            '{"annotations":[{"kind":"circle","x":494,"y":976,"text":"Start"}],"actions":[{"type":"open_app","text":"Notepad"}],"status":"done"}'
+        ]
+    )
+    orch_guide = SkydiveOrchestrator(
+        config=AppConfig(initial_mode="guide"),
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_guide,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(on_annotations=lambda a, _m: drawn_guide.extend(a)),
+        window_provider=lambda **_: chrome,
+        app_launcher=lambda q, _bt: (launched_in_guide.append(q), LaunchResult(launched=True))[1],
+    )
+    orch_guide.run_task("Show me the Start button")
+    assert launched_in_guide == []
+    assert len(drawn_guide) == 1
+    assert drawn_guide[0].precise is True
+    sx, sy = screen.mapper.norm_to_screen(drawn_guide[0].x, drawn_guide[0].y)
+    assert abs(sx - 2494) <= 6
+    assert abs(sy - 2136) <= 6
+
+

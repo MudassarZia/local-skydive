@@ -36,6 +36,7 @@ class ActionType(StrEnum):
     SCROLL = "scroll"
     TYPE_TEXT = "type_text"
     HOTKEY = "hotkey"
+    OPEN_APP = "open_app"
     WAIT = "wait"
     ZOOM_REGION = "zoom_region"
     RESET_ZOOM = "reset_zoom"
@@ -65,6 +66,7 @@ class AnnotationSpec(BaseModel):
     text: str = ""
     color: str | None = None
     duration_ms: int = Field(default=4500, ge=300, le=30000)
+    precise: bool = False
 
 
 class ActionSpec(BaseModel):

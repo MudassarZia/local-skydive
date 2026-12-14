@@ -383,3 +383,53 @@ def test_mixed_dpi_confirm_card_and_hud_stay_within_monitor_bounds_and_voice_con
         skydive_app.hud.close()
         skydive_app.canvas.close()
         skydive_app.qt_app.processEvents()
+
+
+def test_canvas_renders_precise_and_general_annotations_with_5k2k_and_dpi_scaling() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "windows")
+    app = QApplication.instance() or QApplication(sys.argv)
+
+    # 1. 5120x2160 at dpr=1.0 -> _ui_scale() scales cleanly to 2.0x
+    phys_5k = ScreenRegion(left=0, top=0, width=5120, height=2160)
+    mapper_5k = CoordinateMapper.full_screen(5120, 2160)
+    canvas_5k = SkydiveOverlayCanvas(phys_5k, PRESET_THEMES["Midnight Cyan"], logical_desktop=phys_5k)
+    try:
+        assert abs(canvas_5k._ui_scale() - 2.0) < 0.01
+        canvas_5k.add_annotations(
+            [
+                AnnotationSpec(kind=AnnotationKind.CIRCLE, x=487, y=989, radius=37, text="Start", precise=True),
+                AnnotationSpec(kind=AnnotationKind.CIRCLE, x=300, y=300, radius=28, text="General Area", precise=False),
+                AnnotationSpec(kind=AnnotationKind.BOX, x=200, y=200, x2=350, y2=260, text="Exact Box", precise=True),
+                AnnotationSpec(kind=AnnotationKind.BOX, x=600, y=200, x2=620, y2=210, text="Soft Region", precise=False),
+                AnnotationSpec(kind=AnnotationKind.ARROW, x=700, y=400, x2=820, y2=520, text="Look here", precise=False),
+            ],
+            mapper_5k,
+        )
+        canvas_5k.repaint()
+        app.processEvents()
+        assert canvas_5k._annotations[0].precise is True
+        assert canvas_5k._annotations[1].precise is False
+    finally:
+        canvas_5k.close()
+        app.processEvents()
+
+    # 2. 4K at 150% DPI: precise radius computed in physical px converts cleanly into logical px
+    phys_4k = ScreenRegion(left=0, top=0, width=3840, height=2160)
+    logi_4k = ScreenRegion(left=0, top=0, width=2560, height=1440)
+    mapper_4k = CoordinateMapper.full_screen(3840, 2160)
+    canvas_4k = SkydiveOverlayCanvas(
+        phys_4k,
+        PRESET_THEMES["Midnight Cyan"],
+        logical_desktop=logi_4k,
+        screen_mappings=[ScreenMapping(physical=phys_4k, logical=logi_4k, dpr=1.5)],
+    )
+    try:
+        canvas_4k.add_annotations(
+            [AnnotationSpec(kind=AnnotationKind.CIRCLE, x=500, y=500, radius=60, text="Button", precise=True)],
+            mapper_4k,
+        )
+        assert abs(canvas_4k._annotations[0].radius - 40.0) < 1.0
+    finally:
+        canvas_4k.close()
+        app.processEvents()
+

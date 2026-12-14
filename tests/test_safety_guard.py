@@ -174,3 +174,54 @@ def test_hud_foreground_allows_clicking_other_app_while_blocking_self_and_uac() 
     d_uac = guard.evaluate(click_chrome, uac, target_window=chrome)
     assert d_uac.verdict == SafetyVerdict.BLOCK
     assert d_uac.rule_id == "block_security_process"
+
+
+def test_global_shell_hotkeys_and_open_app_policy_with_terminal_or_hud_foreground() -> None:
+    guard = SafetyGuard(SafetyConfig(), own_pid=4242)
+    ps = WindowContext(hwnd=11, pid=100, process_name="powershell.exe", title="Windows PowerShell")
+    own_hud = WindowContext(hwnd=20, pid=4242, process_name="python.exe", title="Local Skydive")
+    uac = WindowContext(hwnd=99, pid=700, process_name="consent.exe", title="User Account Control", is_elevated=True)
+
+    # Global Windows OS shell hotkeys work even when PowerShell or Local Skydive HUD is foreground
+    for keys in (["win"], ["windows"], ["win", "s"], ["alt", "tab"], ["win", "e"], ["win", "1"]):
+        act = ActionSpec(type=ActionType.HOTKEY, keys=keys)
+        assert guard.evaluate(act, ps).verdict == SafetyVerdict.ALLOW
+        assert guard.evaluate(act, own_hud).verdict == SafetyVerdict.ALLOW
+        # UAC dialog still hard-blocks even global hotkeys!
+        assert guard.evaluate(act, uac).verdict == SafetyVerdict.BLOCK
+
+    # Non-shell hotkeys inside PowerShell or HUD are STILL blocked!
+    for bad_keys in (["ctrl", "c"], ["enter"], ["alt", "f4"], ["win", "r"]):
+        act = ActionSpec(type=ActionType.HOTKEY, keys=bad_keys)
+        assert guard.evaluate(act, ps).verdict == SafetyVerdict.BLOCK
+        assert guard.evaluate(act, own_hud).verdict == SafetyVerdict.BLOCK
+
+    # OPEN_APP for benign apps works even while PowerShell or HUD holds focus
+    assert guard.evaluate(ActionSpec(type=ActionType.OPEN_APP, text="Notepad"), ps).verdict == SafetyVerdict.ALLOW
+    assert guard.evaluate(ActionSpec(type=ActionType.OPEN_APP, text="Mail"), own_hud).verdict == SafetyVerdict.ALLOW
+    # UAC foreground dialog still blocks OPEN_APP
+    assert guard.evaluate(ActionSpec(type=ActionType.OPEN_APP, text="Notepad"), uac).verdict == SafetyVerdict.BLOCK
+
+    # OPEN_APP blocks terminals, shell metacharacters, admin tools, and self-launch
+    for blocked_app, expected_rule in (
+        ("PowerShell", "block_terminal"),
+        ("cmd", "block_terminal"),
+        ("Windows Terminal", "block_terminal"),
+        ("notepad & calc", "block_unsafe_app_launch"),
+        ("regedit", "block_security_process"),
+        ("Local Skydive", "block_self_modification"),
+        ("", "block_unsafe_app_launch"),
+    ):
+        dec = guard.evaluate(ActionSpec(type=ActionType.OPEN_APP, text=blocked_app), ps)
+        assert dec.verdict == SafetyVerdict.BLOCK, f"Expected BLOCK for {blocked_app!r}"
+        assert dec.rule_id == expected_rule
+
+    # OPEN_APP for password manager requires CONFIRM
+    d_bw = guard.evaluate(ActionSpec(type=ActionType.OPEN_APP, text="Bitwarden"), ps)
+    assert d_bw.verdict == SafetyVerdict.CONFIRM
+    assert d_bw.rule_id == "confirm_password_manager"
+
+    # Terminal OPEN_APP allowed when block_terminals=False
+    guard_cli = SafetyGuard(SafetyConfig(block_terminals=False), own_pid=4242)
+    assert guard_cli.evaluate(ActionSpec(type=ActionType.OPEN_APP, text="Windows Terminal"), ps).verdict == SafetyVerdict.ALLOW
+
