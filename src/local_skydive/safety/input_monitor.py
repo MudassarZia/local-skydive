@@ -51,6 +51,10 @@ GWL_EXSTYLE = -20
 WS_EX_TRANSPARENT = 0x00000020
 GA_ROOT = 2
 
+EVENT_SYSTEM_FOREGROUND = 0x0003
+WINEVENT_OUTOFCONTEXT = 0x0000
+WINEVENT_SKIPOWNPROCESS = 0x0002
+
 LLMHF_INJECTED = 0x00000001
 LLMHF_LOWER_IL_INJECTED = 0x00000002
 LLKHF_INJECTED = 0x00000010
@@ -81,6 +85,16 @@ class KBDLLHOOKSTRUCT(ctypes.Structure):
 
 
 HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+WINEVENTPROC = ctypes.WINFUNCTYPE(
+    None,
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.HWND,
+    wintypes.LONG,
+    wintypes.LONG,
+    wintypes.DWORD,
+    wintypes.DWORD,
+)
 
 user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
 user32.SetWindowsHookExW.restype = wintypes.HHOOK
@@ -88,6 +102,18 @@ user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM,
 user32.CallNextHookEx.restype = LRESULT
 user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
 user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+user32.SetWinEventHook.argtypes = [
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.HMODULE,
+    WINEVENTPROC,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+]
+user32.SetWinEventHook.restype = wintypes.HANDLE
+user32.UnhookWinEvent.argtypes = [wintypes.HANDLE]
+user32.UnhookWinEvent.restype = wintypes.BOOL
 user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.PostThreadMessageW.restype = wintypes.BOOL
 user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
@@ -206,6 +232,7 @@ class GlobalInputMonitor:
         on_human_override: Callable[[str], None],
         on_double_escape: Callable[[], None],
         on_invoke_hotkey: Callable[[], None] | None = None,
+        on_external_foreground_changed: Callable[[int], None] | None = None,
         mouse_threshold_px: int = 28,
         double_esc_window_ms: int = 450,
         own_pid: int | None = None,
@@ -215,6 +242,7 @@ class GlobalInputMonitor:
         self._on_human_override = on_human_override
         self._on_double_escape = on_double_escape
         self._on_invoke_hotkey = on_invoke_hotkey
+        self._on_external_foreground_changed = on_external_foreground_changed
         self._own_pid = os.getpid() if own_pid is None else own_pid
         self._is_own_point = is_own_point or self._default_is_own_point
         self._is_own_foreground = is_own_foreground or self._default_is_own_foreground
@@ -231,6 +259,7 @@ class GlobalInputMonitor:
         # Keep ctypes callback references alive to avoid GC crashes
         self._mouse_cb: HOOKPROC | None = None
         self._kbd_cb: HOOKPROC | None = None
+        self._winevent_cb: WINEVENTPROC | None = None
 
     def _default_is_own_point(self, x: int, y: int) -> bool:
         """Fast check whether screen point (x, y) targets an interactive Local Skydive window."""
@@ -367,6 +396,41 @@ class GlobalInputMonitor:
 
         h_mouse = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_cb, None, 0)
         h_kbd = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kbd_cb, None, 0)
+        h_fg_event = None
+        if self._on_external_foreground_changed is not None:
+            cb_fn = self._on_external_foreground_changed
+
+            def winevent_proc(
+                _hook: int,
+                _event: int,
+                hwnd: int,
+                _id_obj: int,
+                _id_child: int,
+                _ev_tid: int,
+                _ev_time: int,
+            ) -> None:
+                h = int(hwnd or 0)
+                if h <= 0:
+                    return
+                try:
+                    pid = wintypes.DWORD(0)
+                    user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+                    if self._own_pid > 0 and int(pid.value) == self._own_pid:
+                        return
+                    cb_fn(h)
+                except Exception:
+                    pass
+
+            self._winevent_cb = WINEVENTPROC(winevent_proc)
+            h_fg_event = user32.SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                self._winevent_cb,
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
         self._ready.set()
 
         try:
@@ -374,6 +438,8 @@ class GlobalInputMonitor:
                 user32.TranslateMessage(ctypes.byref(msg))
                 user32.DispatchMessageW(ctypes.byref(msg))
         finally:
+            if h_fg_event:
+                user32.UnhookWinEvent(h_fg_event)
             if h_mouse:
                 user32.UnhookWindowsHookEx(h_mouse)
             if h_kbd:

@@ -984,7 +984,6 @@ class SkydiveOrchestrator:
                         win = self._window_provider(include_uia=_inc, uia_timeout_ms=_budget)
                         if (
                             self._is_own_window(win)
-                            and self._mode == InteractionMode.ACT
                             and self._own_focus_yielder is not None
                         ):
                             try:
@@ -1434,25 +1433,27 @@ class SkydiveOrchestrator:
                         and (action.x is None or action.y is None)
                         and self._cursor_pos_provider is not None
                         and self._point_window_provider is not None
-                        and self._can_passthrough_hud(action)
                     ):
                         try:
                             cpx, cpy = self._cursor_pos_provider()
                             cur_win = self._point_window_provider(cpx, cpy)
                             if self._is_own_window(cur_win):
-                                assert self._hud_passthrough_handler is not None
                                 resolved_under_cursor = False
-                                if self._hud_passthrough_handler(True):
-                                    try:
-                                        underlying_cur = self._point_window_provider(cpx, cpy)
-                                        if self._has_valid_external_window(underlying_cur):
-                                            target_win = underlying_cur
-                                            use_hud_passthrough = True
-                                            resolved_under_cursor = True
-                                    finally:
-                                        self._hud_passthrough_handler(False)
+                                if self._can_passthrough_hud(action):
+                                    assert self._hud_passthrough_handler is not None
+                                    if self._hud_passthrough_handler(True):
+                                        try:
+                                            underlying_cur = self._point_window_provider(cpx, cpy)
+                                            if self._has_valid_external_window(underlying_cur):
+                                                target_win = underlying_cur
+                                                use_hud_passthrough = True
+                                                resolved_under_cursor = True
+                                        finally:
+                                            self._hud_passthrough_handler(False)
                                 if not resolved_under_cursor:
                                     target_win = cur_win
+                            elif self._has_valid_external_window(cur_win):
+                                target_win = cur_win
                         except Exception:
                             pass
 
@@ -1679,6 +1680,8 @@ class SkydiveOrchestrator:
                             executed = self._execute_action(
                                 action, mapper, override_point=exec_point_override
                             )
+                            if executed and not self._is_interrupted():
+                                time.sleep(0.015)
                         finally:
                             self._hud_passthrough_handler(False)
                     else:

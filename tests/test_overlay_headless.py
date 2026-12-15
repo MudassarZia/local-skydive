@@ -547,9 +547,11 @@ def test_screen_text_overlay_replaces_talking_and_speed_mode_switches_cleanly(mo
 def test_hud_non_activating_show_typing_guard_and_live_win32_passthrough() -> None:
     import ctypes
     import threading
+    import time
     from ctypes import wintypes
 
-    from PySide6.QtCore import QTimer
+    from PySide6.QtCore import QPoint, QPointF, Qt, QTimer
+    from PySide6.QtGui import QWheelEvent
 
     from local_skydive.control.window_info import (
         find_top_external_window,
@@ -558,6 +560,7 @@ def test_hud_non_activating_show_typing_guard_and_live_win32_passthrough() -> No
     from local_skydive.overlay.win32_window import set_window_click_through
 
     os.environ.setdefault("QT_QPA_PLATFORM", "windows")
+    prev_fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
     app = QApplication.instance() or QApplication(sys.argv)
 
     bg = QWidget()
@@ -660,12 +663,261 @@ def test_hud_non_activating_show_typing_guard_and_live_win32_passthrough() -> No
             assert get_foreground_window_context(include_uia=False).pid == os.getpid()
             assert hud.yield_focus_to_previous_window() is True
             assert get_foreground_window_context(include_uia=False).pid != os.getpid()
+
+            # 6. Cross-thread _yield_hud_focus runs on GUI thread without deadlocking
+            assert restore_foreground_window(hud_hwnd, timeout_s=0.35) is True
+            assert get_foreground_window_context(include_uia=False).pid == os.getpid()
+            yield_loop = QEventLoop()
+            yield_res: list[bool] = []
+
+            def _yield_worker() -> None:
+                yield_res.append(skydive_app._yield_hud_focus())
+                QTimer.singleShot(0, yield_loop.quit)
+
+            yt = threading.Thread(target=_yield_worker, daemon=True)
+            yt.start()
+            QTimer.singleShot(1000, yield_loop.quit)
+            yield_loop.exec()
+            yt.join(timeout=1.0)
+            assert yield_res == [True]
+            assert get_foreground_window_context(include_uia=False).pid != os.getpid()
+
+        # 7. Passthrough timeout failsafe: if GUI thread stalls past wait timeout, delayed signal
+        #    MUST NOT leave HUD permanently click-through (WS_EX_TRANSPARENT stays cleared)!
+        timeout_res: list[bool] = []
+
+        def _timeout_worker() -> None:
+            timeout_res.append(skydive_app._set_hud_passthrough(True))
+
+        tt = threading.Thread(target=_timeout_worker, daemon=True)
+        tt.start()
+        # Intentionally do NOT pump Qt events until worker times out (>0.25s)
+        tt.join(timeout=1.5)
+        assert timeout_res == [False]
+        # Now drain the queued stale enable + failsafe disable signals on the GUI thread
+        for _ in range(10):
+            app.processEvents()
+            time.sleep(0.01)
+        assert get_window_context_at_point(cx, cy).hwnd == hud_hwnd
+
+        # 8. Wheel events on HUD QComboBoxes / QSlider are ignored (cannot accidentally mutate Mode/Model/Speed)
+        orig_mode_idx = hud._mode_combo.currentIndex()
+        orig_speed_val = hud._speed_slider.value()
+        wheel_ev = QWheelEvent(
+            QPointF(5.0, 5.0),
+            QPointF(5.0, 5.0),
+            QPoint(0, 0),
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(hud._mode_combo, wheel_ev)
+        QApplication.sendEvent(hud._speed_slider, wheel_ev)
+        app.processEvents()
+        assert hud._mode_combo.currentIndex() == orig_mode_idx
+        assert hud._speed_slider.value() == orig_speed_val
+
+        # 9. One-shot _last_external_hwnd is consumed on yield when no live tracker is running (no stale hijack),
+        #    while live tracker updates always track the latest external HWND cleanly.
+        hud._has_live_fg_tracker = False
+        hud.note_external_hwnd(999991, from_live_tracker=False)
+        assert hud.preferred_external_hwnd() == 999991
+        hud.yield_focus_to_previous_window()
+        assert hud.preferred_external_hwnd() == 0
+
+        hud.note_external_hwnd(111111, from_live_tracker=True)
+        assert hud.preferred_external_hwnd() == 111111
+        hud.note_external_hwnd(222222, from_live_tracker=True)
+        assert hud.preferred_external_hwnd() == 222222
+
+        # 10. Typing recency guard: keystrokes refresh activity, while stale Custom Instructions focus expires
+        hud._input_focused = True
+        hud._input_activity_ts = time.monotonic() - 10.0
+        hud._input_has_text = False
+        assert hud.is_user_typing_input() is False
+        hud._on_command_text_changed("")  # Simulates Backspace clearing text while focused
+        assert hud.is_user_typing_input() is True
+        hud._submit_text()  # Clicking Go when empty clears focus and typing guard
+        assert hud.is_user_typing_input() is False
+
+        hud._custom_instr_focused = True
+        hud._custom_instr_activity_ts = time.monotonic() - 10.0
+        assert hud.is_user_typing_input() is False
+        hud._on_custom_instr_text_changed("Prefer Chrome")
+        assert hud.is_user_typing_input() is True
+        hud._toggle_drawer(False)
+        assert hud.is_user_typing_input() is False
     finally:
         skydive_app.confirm_card.close()
         skydive_app.hud.close()
         skydive_app.canvas.close()
         bg.close()
         app.processEvents()
+        if prev_fg > 0:
+            restore_foreground_window(prev_fg, timeout_s=0.25)
+
+
+def test_live_win32_sendinput_passthrough_progman_fallback_and_foreground_hook() -> None:
+    """Live Windows 11 verification of SendInput pass-through, Progman desktop yield, and WinEventHook."""
+    import ctypes
+    import subprocess
+    import time
+
+    from local_skydive.control.win32_input import (
+        Win32Controller,
+        enable_per_monitor_dpi_awareness,
+        get_cursor_position,
+    )
+    from local_skydive.safety.input_monitor import GlobalInputMonitor
+
+    enable_per_monitor_dpi_awareness()
+    user32 = ctypes.windll.user32
+    prev_fg = int(user32.GetForegroundWindow() or 0)
+    prev_cur = get_cursor_position()
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "windows")
+    app = QApplication.instance() or QApplication(sys.argv)
+
+    child_code = """
+import ctypes
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import QApplication, QPushButton, QVBoxLayout, QWidget
+
+try:
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+except Exception:
+    pass
+app = QApplication([])
+w = QWidget(None, Qt.WindowType.FramelessWindowHint)
+w.setWindowTitle("SkydiveLivePassthroughTarget")
+lay = QVBoxLayout(w)
+lay.setContentsMargins(0, 0, 0, 0)
+btn = QPushButton("External Target Button")
+btn.setMinimumSize(1260, 180)
+btn.clicked.connect(lambda: print("CHILD_CLICKED", flush=True))
+def on_wheel(ev):
+    print("CHILD_WHEEL:" + str(ev.angleDelta().y()), flush=True)
+w.wheelEvent = on_wheel
+btn.wheelEvent = on_wheel
+lay.addWidget(btn)
+w.setGeometry(320, 320, 1260, 180)
+w.show()
+QTimer.singleShot(20, lambda: print("CHILD_READY:" + str(int(w.winId())), flush=True))
+app.exec()
+"""
+    child = subprocess.Popen(
+        [sys.executable, "-c", child_code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    cfg = AppConfig()
+    cfg.voice.enabled = False
+    cfg.voice.tts_enabled = False
+    cfg.control.speed_mode = "fastest"
+    skydive_app = LocalSkydiveApp(cfg, launch_server=False, persist_prefs=False)
+    fg_events: list[int] = []
+    monitor = GlobalInputMonitor(
+        on_human_override=lambda _r: None,
+        on_double_escape=lambda: None,
+        on_external_foreground_changed=fg_events.append,
+    )
+    try:
+        assert child.stdout is not None
+        ready_line = child.stdout.readline().strip()
+        assert ready_line.startswith("CHILD_READY:"), f"Unexpected child output: {ready_line!r}"
+        child_hwnd = int(ready_line.split(":")[1])
+
+        # Bring child target window to the front of normal windows so HUD sits directly over child
+        # (and NEVER over any unrelated user desktop window).
+        assert restore_foreground_window(child_hwnd, timeout_s=0.35) is True
+
+        monitor.start()
+        hud = skydive_app.hud
+        hud_stops: list[str] = []
+        hud_modes: list[str] = []
+        hud.stop_clicked.connect(lambda: hud_stops.append("STOP"))
+        hud.mode_changed.connect(lambda m: hud_modes.append(m))
+        hud.move(320, 320)
+        hud.show()
+        hud.raise_()
+        for _ in range(12):
+            app.processEvents()
+            time.sleep(0.015)
+
+        hud_hwnd = int(hud.winId())
+        dpr = hud.devicePixelRatioF()
+        stop_pt = hud._stop_btn.mapToGlobal(hud._stop_btn.rect().center())
+        stop_px, stop_py = int(round(stop_pt.x() * dpr)), int(round(stop_pt.y() * dpr))
+        combo_pt = hud._mode_combo.mapToGlobal(hud._mode_combo.rect().center())
+        combo_px, combo_py = int(round(combo_pt.x() * dpr)), int(round(combo_pt.y() * dpr))
+
+        mapper = CoordinateMapper(
+            virtual_desktop=skydive_app.screen.virtual_desktop,
+            capture_region=skydive_app.screen.virtual_desktop,
+        )
+        ctrl = Win32Controller(config=cfg.control)
+
+        from local_skydive.control.window_info import get_window_context_at_point
+
+        # 1. Live SendInput click directly over HUD STOP button passes through to child window
+        assert get_window_context_at_point(stop_px, stop_py).hwnd == hud_hwnd
+        assert skydive_app._set_hud_passthrough(True) is True
+        try:
+            assert get_window_context_at_point(stop_px, stop_py).hwnd == child_hwnd
+            assert ctrl.click(stop_px, stop_py, mapper) is True
+            time.sleep(0.03)
+        finally:
+            assert skydive_app._set_hud_passthrough(False) is True
+
+        # 2. Live SendInput scroll directly over HUD Mode QComboBox passes through to child window
+        assert get_window_context_at_point(combo_px, combo_py).hwnd == hud_hwnd
+        assert skydive_app._set_hud_passthrough(True) is True
+        try:
+            assert get_window_context_at_point(combo_px, combo_py).hwnd == child_hwnd
+            assert ctrl.scroll(combo_px, combo_py, mapper, delta_y=-2) is True
+            time.sleep(0.03)
+        finally:
+            assert skydive_app._set_hud_passthrough(False) is True
+
+        for _ in range(12):
+            app.processEvents()
+            time.sleep(0.015)
+
+        assert hud_stops == []
+        assert hud_modes == []
+
+        # 3. Live Progman desktop fallback accepts focus cleanly from foreground HUD
+        progman = int(user32.FindWindowW("Progman", None) or 0)
+        if progman > 0:
+            assert restore_foreground_window(hud_hwnd, timeout_s=0.35) is True
+            assert restore_foreground_window(progman, timeout_s=0.35) is True
+            assert get_foreground_window_context(include_uia=False).hwnd == progman
+
+        # 4. Live EVENT_SYSTEM_FOREGROUND WinEventHook observed external window switches (child / Progman)
+        restore_foreground_window(child_hwnd, timeout_s=0.35)
+        time.sleep(0.05)
+        assert any(h in (child_hwnd, progman) for h in fg_events)
+
+        # Verify child received both the real click and the real mouse wheel!
+        child.terminate()
+        out, _err = child.communicate(timeout=3.0)
+        assert "CHILD_CLICKED" in out
+        assert "CHILD_WHEEL:-240" in out
+    finally:
+        monitor.stop()
+        if child.poll() is None:
+            child.terminate()
+            child.communicate(timeout=3.0)
+        skydive_app.confirm_card.close()
+        skydive_app.hud.close()
+        skydive_app.canvas.close()
+        app.processEvents()
+        user32.SetCursorPos(prev_cur[0], prev_cur[1])
+        if prev_fg > 0:
+            restore_foreground_window(prev_fg, timeout_s=0.25)
 
 
 

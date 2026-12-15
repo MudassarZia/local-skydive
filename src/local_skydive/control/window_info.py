@@ -28,6 +28,7 @@ GA_ROOT = 2
 GW_HWNDNEXT = 2
 SW_RESTORE = 9
 GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
@@ -43,7 +44,8 @@ _SHELL_CHROME_CLASSES: frozenset[str] = frozenset(
         "TopLevelWindowForOverflowXamlIsland",
     }
 )
-_DESKTOP_FALLBACK_CLASSES: frozenset[str] = frozenset({"Progman", "WorkerW", "Shell_TrayWnd"})
+_DESKTOP_FALLBACK_ORDER: tuple[str, ...] = ("Progman", "WorkerW", "Shell_TrayWnd")
+_DESKTOP_FALLBACK_CLASSES: frozenset[str] = frozenset(_DESKTOP_FALLBACK_ORDER)
 
 _UIA_MODULE = None
 
@@ -283,18 +285,20 @@ def _window_class_name(hwnd: int) -> str:
     return buf.value[:n] if n > 0 else ""
 
 
-def _is_usable_external_window(
+def is_usable_external_window(
     hwnd: int,
-    exclude_pid: int,
+    exclude_pid: int | None = None,
     *,
     allow_shell: bool = False,
 ) -> bool:
+    """Return True if `hwnd` is a visible, non-cloaked, interactive external top-level window."""
+    exclude = os.getpid() if exclude_pid is None else int(exclude_pid)
     if hwnd <= 0 or not user32.IsWindow(hwnd):
         return False
     if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd) or not user32.IsWindowEnabled(hwnd):
         return False
     pid = get_window_pid(hwnd)
-    if pid <= 0 or (exclude_pid > 0 and pid == exclude_pid):
+    if pid <= 0 or (exclude > 0 and pid == exclude):
         return False
     if is_window_cloaked(hwnd):
         return False
@@ -320,6 +324,57 @@ def _is_usable_external_window(
     return not (cls == "Windows.UI.Core.CoreWindow" and user32.GetWindowTextLengthW(hwnd) <= 0)
 
 
+_is_usable_external_window = is_usable_external_window
+
+
+def _collect_external_window_candidates(
+    exclude_pid: int,
+    *,
+    preferred_hwnd: int = 0,
+    max_apps: int = 4,
+) -> tuple[list[int], list[int]]:
+    """Collect ordered `(app_candidates, desktop_fallbacks)` in Win32 Z-order.
+
+    Prefers a valid `preferred_hwnd`, then normal (non-topmost) desktop windows before unrelated
+    external `WS_EX_TOPMOST` overlays. Desktop fallbacks prefer `Progman`/`WorkerW` over
+    `Shell_TrayWnd` (which may be auto-hidden).
+    """
+    normal_apps: list[int] = []
+    topmost_apps: list[int] = []
+    desktop_by_class: dict[str, int] = {}
+    seen_hwnds: set[int] = set()
+
+    if preferred_hwnd > 0 and is_usable_external_window(preferred_hwnd, exclude_pid, allow_shell=False):
+        pref = int(preferred_hwnd)
+        normal_apps.append(pref)
+        seen_hwnds.add(pref)
+
+    cur = int(user32.GetTopWindow(None) or 0)
+    seen = 0
+    while cur and seen < 500:
+        seen += 1
+        if cur not in seen_hwnds:
+            if is_usable_external_window(cur, exclude_pid, allow_shell=False):
+                ex = int(_get_window_long_ptr(wintypes.HWND(cur), GWL_EXSTYLE))
+                if ex & WS_EX_TOPMOST:
+                    if len(topmost_apps) < max_apps:
+                        topmost_apps.append(cur)
+                elif len(normal_apps) < max_apps:
+                    normal_apps.append(cur)
+                seen_hwnds.add(cur)
+            elif is_usable_external_window(cur, exclude_pid, allow_shell=True):
+                cls = _window_class_name(cur)
+                if cls in _DESKTOP_FALLBACK_CLASSES and cls not in desktop_by_class:
+                    desktop_by_class[cls] = cur
+        if len(normal_apps) >= max_apps and "Progman" in desktop_by_class:
+            break
+        cur = int(user32.GetWindow(cur, GW_HWNDNEXT) or 0)
+
+    apps = (normal_apps + topmost_apps)[:max_apps]
+    fallbacks = [desktop_by_class[cls] for cls in _DESKTOP_FALLBACK_ORDER if cls in desktop_by_class]
+    return apps, fallbacks
+
+
 def find_top_external_window(
     exclude_pid: int | None = None,
     *,
@@ -327,20 +382,16 @@ def find_top_external_window(
 ) -> int:
     """Find the topmost visible, non-cloaked desktop window outside `exclude_pid` in Z-order."""
     exclude = os.getpid() if exclude_pid is None else int(exclude_pid)
-    if preferred_hwnd > 0 and _is_usable_external_window(preferred_hwnd, exclude, allow_shell=False):
+    if preferred_hwnd > 0 and is_usable_external_window(preferred_hwnd, exclude, allow_shell=False):
         return int(preferred_hwnd)
-
-    desktop_fallback = 0
-    cur = int(user32.GetTopWindow(None) or 0)
-    seen = 0
-    while cur and seen < 500:
-        seen += 1
-        if _is_usable_external_window(cur, exclude, allow_shell=False):
-            return cur
-        if not desktop_fallback and _is_usable_external_window(cur, exclude, allow_shell=True):
-            desktop_fallback = cur
-        cur = int(user32.GetWindow(cur, GW_HWNDNEXT) or 0)
-    return desktop_fallback
+    apps, fallbacks = _collect_external_window_candidates(
+        exclude, preferred_hwnd=0, max_apps=1
+    )
+    if apps:
+        return apps[0]
+    if fallbacks:
+        return fallbacks[0]
+    return 0
 
 
 def yield_foreground_from_own_process(
@@ -358,11 +409,38 @@ def yield_foreground_from_own_process(
     if fg > 0 and get_window_pid(fg) != own:
         return fg
 
-    target = find_top_external_window(exclude_pid=own, preferred_hwnd=preferred_hwnd)
-    if target <= 0:
+    apps, fallbacks = _collect_external_window_candidates(
+        own, preferred_hwnd=preferred_hwnd, max_apps=4
+    )
+    candidates: list[int] = list(apps) + list(fallbacks)
+    if not candidates:
         return 0
-    if restore_foreground_window(target, timeout_s=timeout_s):
-        return target
+
+    deadline = time.monotonic() + max(0.05, timeout_s)
+    tried: set[int] = set()
+    idx = 0
+    while idx < len(candidates):
+        target = candidates[idx]
+        idx += 1
+        if target in tried or target <= 0:
+            continue
+        tried.add(target)
+        remaining = max(0.04, min(0.12, deadline - time.monotonic()))
+        if restore_foreground_window(target, timeout_s=remaining):
+            return target
+        cur_fg = int(user32.GetForegroundWindow() or 0)
+        if cur_fg > 0 and get_window_pid(cur_fg) != own:
+            return cur_fg
+        # If the top app refused activation because it is elevated (UIPI), deactivate our HUD via
+        # desktop fallback next instead of raising a lower background window on top of it.
+        if target in apps:
+            _, is_elev = _get_process_info(get_window_pid(target))
+            if is_elev and fallbacks:
+                candidates = fallbacks
+                idx = 0
+                continue
+        if time.monotonic() >= deadline:
+            break
     cur_fg = int(user32.GetForegroundWindow() or 0)
     if cur_fg > 0 and get_window_pid(cur_fg) != own:
         return cur_fg

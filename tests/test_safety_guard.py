@@ -423,6 +423,12 @@ def test_extended_global_shell_hotkeys_and_explicit_self_control_detection() -> 
         ["ctrl", "alt", "tab"],
         ["alt", "esc"],
         ["win", ","],
+        ["win", "u"],
+        ["win", "t"],
+        ["win", "shift", "t"],
+        ["win", "b"],
+        ["printscreen"],
+        ["win", "print_screen"],
         ["volume_up"],
         ["volume_mute"],
         ["media_play_pause"],
@@ -463,6 +469,19 @@ def test_extended_global_shell_hotkeys_and_explicit_self_control_detection() -> 
         "Close tab",
     ):
         assert is_explicit_self_control_target(benign_desc) is False, f"False positive on benign target: {benign_desc!r}"
+
+    # Coordinate-less SCROLL resolved at live cursor position uses target_window (not stale HUD fg),
+    # while still blocking UAC foreground and blocking scroll directly onto own HUD or terminal!
+    chrome = WindowContext(hwnd=55, pid=500, process_name="chrome.exe", title="Chrome")
+    scroll_no_xy = ActionSpec(type=ActionType.SCROLL, delta_y=-4, target_description="Scroll page down")
+    assert guard.evaluate(scroll_no_xy, own_hud, target_window=chrome).verdict == SafetyVerdict.ALLOW
+    assert guard.evaluate(scroll_no_xy, uac, target_window=chrome).verdict == SafetyVerdict.BLOCK
+    d_scroll_self = guard.evaluate(scroll_no_xy, chrome, target_window=own_hud)
+    assert d_scroll_self.verdict == SafetyVerdict.BLOCK
+    assert d_scroll_self.rule_id == "block_self_modification"
+    d_scroll_term = guard.evaluate(scroll_no_xy, chrome, target_window=ps)
+    assert d_scroll_term.verdict == SafetyVerdict.BLOCK
+    assert d_scroll_term.rule_id == "block_terminal"
 
 
 

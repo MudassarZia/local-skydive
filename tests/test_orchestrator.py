@@ -1609,6 +1609,123 @@ def test_hud_focus_yield_uia_strip_global_taskmgr_and_hud_occlusion_passthrough_
     assert state_at_click == [True]
     assert passthrough_state[0] is False
 
+    # 10. SECURITY + FALSE-BLOCK REGRESSION for coordinate-less SCROLL:
+    #     (a) Explicit self-control scroll over HUD while Chrome is foreground MUST BLOCK (never bypass!)
+    ctrl_scroll_attack = _PassthroughAssertCtrl()
+    vlm_scroll_attack = _SequenceVLM(
+        ['{"actions":[{"type":"scroll","delta_y":-1,"target_description":"Scroll Skydive HUD controls"}],"status":"done"}']
+    )
+    orch_scroll_attack = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_scroll_attack,  # type: ignore[arg-type]
+        controller=ctrl_scroll_attack,  # type: ignore[arg-type]
+        safety_guard=SafetyGuard(cfg.safety, own_pid=own_pid),
+        window_provider=lambda **_: chrome,
+        point_window_provider=lambda _x, _y: chrome if passthrough_state[0] else own_hud,
+        cursor_pos_provider=lambda: (500, 950),
+        hud_passthrough_handler=set_passthrough,
+    )
+    orch_scroll_attack.run_task("Change Skydive mode")
+    assert ctrl_scroll_attack.events == []
+    assert passthrough_state[0] is False
+
+    #     (b) Without a passthrough handler, coordinate-less scroll over HUD while Chrome is fg MUST BLOCK!
+    ctrl_scroll_no_pt = _PassthroughAssertCtrl()
+    vlm_scroll_no_pt = _SequenceVLM(
+        ['{"actions":[{"type":"scroll","delta_y":-2,"target_description":"Scroll down"}],"status":"done"}']
+    )
+    orch_scroll_no_pt = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_scroll_no_pt,  # type: ignore[arg-type]
+        controller=ctrl_scroll_no_pt,  # type: ignore[arg-type]
+        safety_guard=SafetyGuard(cfg.safety, own_pid=own_pid),
+        window_provider=lambda **_: chrome,
+        point_window_provider=lambda _x, _y: own_hud,
+        cursor_pos_provider=lambda: (500, 950),
+        hud_passthrough_handler=None,
+    )
+    orch_scroll_no_pt.run_task("Scroll down")
+    assert ctrl_scroll_no_pt.events == []
+
+    #     (c) Benign coordinate-less scroll over HUD (Chrome underneath) STILL succeeds even if
+    #         foreground focus remained on own_hud (own_focus_yielder returned False)!
+    state_at_click.clear()
+    ctrl_scroll_hud_fg = _PassthroughAssertCtrl()
+    vlm_scroll_hud_fg = _SequenceVLM(
+        ['{"actions":[{"type":"scroll","delta_y":-3,"target_description":"Scroll page down"}],"status":"done"}']
+    )
+    orch_scroll_hud_fg = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_scroll_hud_fg,  # type: ignore[arg-type]
+        controller=ctrl_scroll_hud_fg,  # type: ignore[arg-type]
+        safety_guard=SafetyGuard(cfg.safety, own_pid=own_pid),
+        window_provider=lambda **_: own_hud,
+        point_window_provider=lambda _x, _y: chrome if passthrough_state[0] else own_hud,
+        cursor_pos_provider=lambda: (500, 950),
+        own_focus_yielder=lambda: False,
+        hud_passthrough_handler=set_passthrough,
+    )
+    orch_scroll_hud_fg.run_task("Scroll down")
+    assert len(ctrl_scroll_hud_fg.events) == 1
+    assert state_at_click == [True]
+    assert passthrough_state[0] is False
+
+    #     (d) Coordinate-less scroll with cursor over an unfocused Terminal while Chrome is fg MUST BLOCK!
+    ctrl_scroll_term = _PassthroughAssertCtrl()
+    vlm_scroll_term = _SequenceVLM(
+        ['{"actions":[{"type":"scroll","delta_y":-3}],"status":"done"}']
+    )
+    orch_scroll_term = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_scroll_term,  # type: ignore[arg-type]
+        controller=ctrl_scroll_term,  # type: ignore[arg-type]
+        safety_guard=SafetyGuard(cfg.safety, own_pid=own_pid),
+        window_provider=lambda **_: chrome,
+        point_window_provider=lambda _x, _y: terminal,
+        cursor_pos_provider=lambda: (500, 500),
+    )
+    orch_scroll_term.run_task("Scroll terminal")
+    assert ctrl_scroll_term.events == []
+
+    # 11. GUIDE mode ALSO yields residual HUD focus during SEE so the VLM observes the user's real
+    #     foreground app and its UIA elements instead of 'Local Skydive' with stripped UIA!
+    chrome_with_uia = WindowContext(
+        hwnd=10,
+        pid=50,
+        process_name="chrome.exe",
+        title="Chrome",
+        ui_elements=[
+            {"name": "Export PDF", "type": 50000, "cx": 400, "cy": 200, "rect": (360, 185, 440, 215)},
+        ],
+    )
+    guide_fg = [own_hud]
+    cfg_guide = AppConfig()
+    cfg_guide.initial_mode = "guide"
+    vlm_guide = _SequenceVLM(['{"annotations":[],"actions":[],"status":"done"}'])
+
+    def guide_yield() -> bool:
+        guide_fg[0] = chrome_with_uia
+        return True
+
+    orch_guide = SkydiveOrchestrator(
+        config=cfg_guide,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_guide,  # type: ignore[arg-type]
+        controller=_FakeController(),  # type: ignore[arg-type]
+        safety_guard=SafetyGuard(cfg_guide.safety, own_pid=own_pid),
+        window_provider=lambda **_: guide_fg[0],
+        own_focus_yielder=guide_yield,
+    )
+    orch_guide.run_task("Where is Export PDF?")
+    guide_prompt = str(vlm_guide.received_messages[0][1]["content"][0]["text"])
+    assert "chrome.exe" in guide_prompt
+    assert "Export PDF" in guide_prompt
+    assert "Block Terminals" not in guide_prompt
+
 
 
 

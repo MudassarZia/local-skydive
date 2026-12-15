@@ -383,6 +383,11 @@ _KEY_CANONICAL_MAP: dict[str, str] = {
     "medianext": "media_next",
     "mediaprev": "media_prev",
     "mediaplaypause": "media_play_pause",
+    "print_screen": "printscreen",
+    "prtsc": "printscreen",
+    "prtscn": "printscreen",
+    "prtscr": "printscreen",
+    "snapshot": "printscreen",
 }
 
 # Reversible local text-editing and read-only navigation hotkeys that must NEVER falsely trigger
@@ -476,8 +481,14 @@ GLOBAL_SHELL_HOTKEYS: frozenset[frozenset[str]] = frozenset(
         frozenset({"alt", "shift", "esc"}),
         frozenset({"ctrl", "shift", "esc"}),
         frozenset({"win", "a"}),
+        frozenset({"win", "b"}),
         frozenset({"win", "n"}),
+        frozenset({"win", "t"}),
+        frozenset({"win", "shift", "t"}),
+        frozenset({"win", "u"}),
         frozenset({"win", "shift", "s"}),
+        frozenset({"printscreen"}),
+        frozenset({"win", "printscreen"}),
         frozenset({"volume_mute"}),
         frozenset({"volume_down"}),
         frozenset({"volume_up"}),
@@ -592,7 +603,7 @@ class SafetyGuard:
 
         is_coord_pointer = (
             action.type in POINTER_ACTION_TYPES
-            or (action.type == ActionType.SCROLL and action.x is not None and action.y is not None)
+            or action.type == ActionType.SCROLL
         )
         has_resolved_target = is_coord_pointer and _has_window_identity(target_window)
 

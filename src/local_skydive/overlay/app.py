@@ -9,7 +9,7 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QToolTip
 
 from local_skydive.agent.orchestrator import (
     ConfirmationRequest,
@@ -21,8 +21,9 @@ from local_skydive.backend.vlm_client import InferenceMetrics, VLMClient
 from local_skydive.config import PRESET_THEMES, AppConfig, save_user_preferences
 from local_skydive.control.win32_input import enable_per_monitor_dpi_awareness
 from local_skydive.control.window_info import (
+    get_window_pid,
     is_current_process_elevated,
-    yield_foreground_from_own_process,
+    is_usable_external_window,
 )
 from local_skydive.models import AnnotationSpec, InteractionMode, SessionState
 from local_skydive.overlay.canvas import SkydiveOverlayCanvas
@@ -57,7 +58,8 @@ class _UiBridge(QObject):
     cursor_moved = Signal(int, int)
     invoke_hud = Signal()
     profile_synced = Signal(str)
-    hud_passthrough_requested = Signal(bool)
+    hud_passthrough_requested = Signal(int, bool)
+    focus_yield_requested = Signal(int)
 
 
 class LocalSkydiveApp:
@@ -82,6 +84,11 @@ class LocalSkydiveApp:
         self._hud_passthrough_lock = threading.Lock()
         self._hud_passthrough_event = threading.Event()
         self._hud_passthrough_ok = False
+        self._hud_passthrough_seq = 0
+        self._focus_yield_lock = threading.Lock()
+        self._focus_yield_event = threading.Event()
+        self._focus_yield_ok = False
+        self._focus_yield_seq = 0
         self._last_vram: tuple[int, int] | None = None
 
         enable_per_monitor_dpi_awareness()
@@ -154,6 +161,7 @@ class LocalSkydiveApp:
             on_human_override=self._on_human_override,
             on_double_escape=self._on_double_escape,
             on_invoke_hotkey=lambda: self.bridge.invoke_hud.emit(),
+            on_external_foreground_changed=self._on_external_foreground_changed,
             mouse_threshold_px=config.safety.human_override_mouse_px,
             double_esc_window_ms=config.safety.double_esc_window_ms,
         )
@@ -187,6 +195,7 @@ class LocalSkydiveApp:
         self.bridge.invoke_hud.connect(self.hud.focus_command_input)
         self.bridge.profile_synced.connect(self.hud.set_profile)
         self.bridge.hud_passthrough_requested.connect(self._handle_hud_passthrough)
+        self.bridge.focus_yield_requested.connect(self._handle_focus_yield)
 
         self.confirm_card.decided.connect(self._handle_confirmation_decided)
         self.hud.command_submitted.connect(lambda txt: self.orchestrator.submit_user_input(txt, source="text"))
@@ -221,47 +230,99 @@ class LocalSkydiveApp:
         )
         self.bridge.confirmation_requested.emit(req)
 
+    def _on_external_foreground_changed(self, hwnd: int) -> None:
+        """Track live external foreground windows via WinEventHook so HUD focus yield never goes stale."""
+        if self._shutting_down or hwnd <= 0:
+            return
+        try:
+            if is_usable_external_window(hwnd, os.getpid(), allow_shell=False):
+                self.hud.note_external_hwnd(hwnd, from_live_tracker=True)
+        except Exception:
+            pass
+
     def _yield_hud_focus(self) -> bool:
-        """Yield Windows foreground focus away from Local Skydive's HUD unless user is actively typing."""
+        """Yield Windows foreground focus away from Local Skydive's HUD on the GUI thread."""
         if self._shutting_down or self.hud.is_user_typing_input():
             return False
-        hwnd = yield_foreground_from_own_process(
-            own_pid=os.getpid(),
-            preferred_hwnd=self.hud._last_external_hwnd,
-            timeout_s=0.18,
-        )
-        if hwnd > 0:
-            self.hud.note_external_hwnd(hwnd)
-            return True
-        return False
+        with self._focus_yield_lock:
+            if self._shutting_down:
+                return False
+            self._focus_yield_seq += 1
+            seq = self._focus_yield_seq
+            if QThread.currentThread() == self.qt_app.thread():
+                self._handle_focus_yield(seq)
+                return self._focus_yield_ok
+            self._focus_yield_ok = False
+            self._focus_yield_event.clear()
+            self.bridge.focus_yield_requested.emit(seq)
+            signaled = self._focus_yield_event.wait(timeout=0.25)
+            ok = bool(signaled and self._focus_yield_ok)
+            if not signaled:
+                self._focus_yield_seq += 1
+            return ok
+
+    def _handle_focus_yield(self, seq: int) -> None:
+        ok = False
+        try:
+            if (
+                seq == self._focus_yield_seq
+                and not self._shutting_down
+                and not self.hud.is_user_typing_input()
+                and not self.hud._has_open_popup()
+            ):
+                ok = self.hud.yield_focus_to_previous_window()
+        except Exception:
+            ok = False
+        finally:
+            if seq == self._focus_yield_seq:
+                self._focus_yield_ok = ok
+                self._focus_yield_event.set()
 
     def _set_hud_passthrough(self, enabled: bool) -> bool:
         """Temporarily make the capture-excluded HUD click-through on the GUI thread for occluded targets."""
         if self._shutting_down and enabled:
             return False
         with self._hud_passthrough_lock:
+            self._hud_passthrough_seq += 1
+            seq = self._hud_passthrough_seq
             if QThread.currentThread() == self.qt_app.thread():
-                self._handle_hud_passthrough(enabled)
+                self._handle_hud_passthrough(seq, enabled)
                 return self._hud_passthrough_ok
             self._hud_passthrough_ok = False
             self._hud_passthrough_event.clear()
-            self.bridge.hud_passthrough_requested.emit(enabled)
-            signaled = self._hud_passthrough_event.wait(timeout=0.2)
-            return bool(signaled and self._hud_passthrough_ok)
+            self.bridge.hud_passthrough_requested.emit(seq, enabled)
+            signaled = self._hud_passthrough_event.wait(timeout=0.25)
+            ok = bool(signaled and self._hud_passthrough_ok)
+            if enabled and not ok:
+                # Cancel any delayed in-flight enable and enqueue a fail-safe restore so the HUD
+                # can never be stranded in click-through mode after a GUI-thread hiccup/timeout.
+                self._hud_passthrough_seq += 1
+                self.bridge.hud_passthrough_requested.emit(self._hud_passthrough_seq, False)
+            return ok
 
-    def _handle_hud_passthrough(self, enabled: bool) -> None:
+    def _handle_hud_passthrough(self, seq: int, enabled: bool) -> None:
+        ok = False
         try:
-            if enabled and not self.hud.isVisible():
-                self._hud_passthrough_ok = False
+            if enabled and (seq != self._hud_passthrough_seq or self._shutting_down):
+                hwnd = int(self.hud.internalWinId())
+                if hwnd:
+                    set_window_click_through(hwnd, False)
+                ok = False
+            elif enabled and not self.hud.isVisible():
+                ok = False
             else:
-                hwnd = int(self.hud.winId()) if self.hud.isVisible() or not enabled else 0
-                self._hud_passthrough_ok = (
-                    set_window_click_through(hwnd, enabled) if hwnd else (not enabled)
-                )
+                if enabled:
+                    QToolTip.hideText()
+                    hwnd = int(self.hud.winId())
+                else:
+                    hwnd = int(self.hud.winId()) if self.hud.isVisible() else int(self.hud.internalWinId())
+                ok = set_window_click_through(hwnd, enabled) if hwnd else (not enabled)
         except Exception:
-            self._hud_passthrough_ok = False
+            ok = False
         finally:
-            self._hud_passthrough_event.set()
+            if seq == self._hud_passthrough_seq:
+                self._hud_passthrough_ok = ok
+                self._hud_passthrough_event.set()
 
     def _handle_confirmation_decided(self, approved: bool) -> None:
         self.session_log.write("CONFIRM", f"Card decision: {'approved' if approved else 'denied'}")
@@ -286,7 +347,7 @@ class LocalSkydiveApp:
         try:
             if self.hud.isVisible():
                 fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
-                if fg == int(self.hud.winId()):
+                if fg == 0 or get_window_pid(fg) == os.getpid():
                     self.hud.yield_focus_to_previous_window()
         except Exception:
             pass
@@ -463,6 +524,7 @@ class LocalSkydiveApp:
                 self.bridge.state_changed.emit(SessionState.ERROR, str(exc))
 
     def run(self) -> int:
+        self.hud.remember_external_foreground()
         self.canvas.show()
         self.hud.show()
         if self.session_log.path is not None:
@@ -491,6 +553,7 @@ class LocalSkydiveApp:
 
     def shutdown(self) -> None:
         self._shutting_down = True
+        self._focus_yield_event.set()
         self._hud_passthrough_event.set()
         self._confirm_closed_event.set()
         self._vram_timer.stop()
@@ -502,8 +565,9 @@ class LocalSkydiveApp:
         self.server.stop()
         self.session_log.close()
         try:
-            if self.hud.isVisible():
-                set_window_click_through(int(self.hud.winId()), False)
+            hwnd = int(self.hud.internalWinId())
+            if hwnd:
+                set_window_click_through(hwnd, False)
         except Exception:
             pass
         self.confirm_card.close()

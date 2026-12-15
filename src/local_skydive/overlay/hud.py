@@ -8,8 +8,9 @@ import time
 from collections.abc import Sequence
 
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QKeyEvent, QMouseEvent
+from PySide6.QtGui import QKeyEvent, QMouseEvent, QWheelEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QHBoxLayout,
@@ -26,11 +27,35 @@ from PySide6.QtWidgets import (
 from local_skydive.config import PRESET_THEMES, AppConfig, ThemeConfig
 from local_skydive.control.window_info import (
     get_window_pid,
+    is_usable_external_window,
     restore_foreground_window,
     yield_foreground_from_own_process,
 )
 from local_skydive.models import InteractionMode, ScreenRegion, SessionState
 from local_skydive.overlay.win32_window import ScreenMapping, exclude_window_from_capture
+
+
+class _HudComboBox(QComboBox):
+    """HUD dropdown that ignores stray mouse-wheel scrolling and yields focus when its popup closes."""
+
+    def __init__(self, on_popup_hidden=None, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._on_popup_hidden = on_popup_hidden
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # type: ignore[override]
+        event.ignore()
+
+    def hidePopup(self) -> None:  # type: ignore[override]
+        super().hidePopup()
+        if self._on_popup_hidden is not None:
+            self._on_popup_hidden()
+
+
+class _HudSlider(QSlider):
+    """HUD slider that ignores stray mouse-wheel scrolling."""
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # type: ignore[override]
+        event.ignore()
 
 
 class SkydiveHudPill(QWidget):
@@ -75,11 +100,15 @@ class SkydiveHudPill(QWidget):
         self._drag_pos: QPoint | None = None
         self._excluded = False
         self._mic_active = config.voice.enabled
+        self._live_external_hwnd: int = 0
+        self._has_live_fg_tracker: bool = False
         self._last_external_hwnd: int = 0
+        self._last_external_hwnd_ts: float = -1e9
         self._input_has_text: bool = False
         self._input_focused: bool = False
-        self._input_focus_ts: float = -1e9
+        self._input_activity_ts: float = -1e9
         self._custom_instr_focused: bool = False
+        self._custom_instr_activity_ts: float = -1e9
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -154,7 +183,7 @@ class SkydiveHudPill(QWidget):
         self._send_btn.clicked.connect(self._submit_text)
         cmd_row.addWidget(self._send_btn)
 
-        self._mode_combo = QComboBox()
+        self._mode_combo = _HudComboBox(on_popup_hidden=self._schedule_yield_focus)
         self._mode_combo.setObjectName("pillCombo")
         self._mode_combo.addItem("Act", InteractionMode.ACT.value)
         self._mode_combo.addItem("Guide Only", InteractionMode.GUIDE.value)
@@ -164,7 +193,7 @@ class SkydiveHudPill(QWidget):
         self._mode_combo.currentIndexChanged.connect(self._on_mode_index_changed)
         cmd_row.addWidget(self._mode_combo)
 
-        self._speed_mode_combo = QComboBox()
+        self._speed_mode_combo = _HudComboBox(on_popup_hidden=self._schedule_yield_focus)
         self._speed_mode_combo.setObjectName("pillCombo")
         self._speed_mode_combo.setToolTip("Speed mode: Default (smooth) vs Fastest (Skydive turbo speed)")
         self._speed_mode_combo.addItem("Default", "default")
@@ -175,7 +204,7 @@ class SkydiveHudPill(QWidget):
         self._speed_mode_combo.currentIndexChanged.connect(self._on_speed_mode_index_changed)
         cmd_row.addWidget(self._speed_mode_combo)
 
-        self._profile_combo = QComboBox()
+        self._profile_combo = _HudComboBox(on_popup_hidden=self._schedule_yield_focus)
         self._profile_combo.setObjectName("pillCombo")
         for pid, prof in config.profiles.items():
             self._profile_combo.addItem(prof.display_name, pid)
@@ -194,7 +223,7 @@ class SkydiveHudPill(QWidget):
 
         self._stop_btn = QPushButton("STOP")
         self._stop_btn.setObjectName("stopBtn")
-        self._stop_btn.clicked.connect(self.stop_clicked.emit)
+        self._stop_btn.clicked.connect(self._handle_stop_clicked)
         cmd_row.addWidget(self._stop_btn)
 
         shell_layout.addLayout(cmd_row)
@@ -210,7 +239,7 @@ class SkydiveHudPill(QWidget):
         opts_row.setSpacing(14)
 
         opts_row.addWidget(QLabel("Pointer Speed:"))
-        self._speed_slider = QSlider(Qt.Orientation.Horizontal)
+        self._speed_slider = _HudSlider(Qt.Orientation.Horizontal)
         self._speed_slider.setRange(5, 30)  # 0.5x to 3.0x
         self._speed_slider.setValue(int(round(config.control.pointer_speed * 10)))
         self._speed_slider.setFixedWidth(110)
@@ -221,7 +250,7 @@ class SkydiveHudPill(QWidget):
         opts_row.addWidget(self._speed_val_label)
 
         opts_row.addWidget(QLabel("Theme:"))
-        self._theme_combo = QComboBox()
+        self._theme_combo = _HudComboBox(on_popup_hidden=self._schedule_yield_focus)
         self._theme_combo.setObjectName("pillCombo")
         for tname in PRESET_THEMES:
             self._theme_combo.addItem(tname, tname)
@@ -272,6 +301,7 @@ class SkydiveHudPill(QWidget):
             "Optional rules Skydive always follows (e.g. 'Prefer Chrome; never close VS Code') • Ctrl+Alt+Space summons HUD"
         )
         self._custom_instr_input.setText(config.custom_instructions)
+        self._custom_instr_input.textChanged.connect(self._on_custom_instr_text_changed)
         self._custom_instr_input.editingFinished.connect(
             lambda: self.custom_instructions_changed.emit(self._custom_instr_input.text().strip())
         )
@@ -362,80 +392,111 @@ class SkydiveHudPill(QWidget):
         """Capture the current non-Skydive foreground HWND so focus can cleanly return after HUD use."""
         try:
             fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
-            if fg > 0 and get_window_pid(fg) != os.getpid():
+            if (
+                fg > 0
+                and get_window_pid(fg) != os.getpid()
+                and is_usable_external_window(fg, os.getpid(), allow_shell=False)
+            ):
                 self._last_external_hwnd = fg
+                self._last_external_hwnd_ts = time.monotonic()
+                if self._has_live_fg_tracker:
+                    self._live_external_hwnd = fg
         except Exception:
             pass
 
-    def note_external_hwnd(self, hwnd: int) -> None:
-        if hwnd > 0:
-            self._last_external_hwnd = int(hwnd)
+    def note_external_hwnd(self, hwnd: int, *, from_live_tracker: bool = False) -> None:
+        if hwnd <= 0:
+            return
+        h = int(hwnd)
+        if from_live_tracker:
+            self._has_live_fg_tracker = True
+            self._live_external_hwnd = h
+        self._last_external_hwnd = h
+        self._last_external_hwnd_ts = time.monotonic()
+
+    def preferred_external_hwnd(self) -> int:
+        """Return the best fresh external HWND hint (or 0 to defer to live Win32 Z-order)."""
+        if self._has_live_fg_tracker and self._live_external_hwnd > 0:
+            return self._live_external_hwnd
+        if self._last_external_hwnd > 0 and (time.monotonic() - self._last_external_hwnd_ts) < 30.0:
+            return self._last_external_hwnd
+        return 0
 
     def is_user_typing_input(self) -> bool:
         """Thread-safe check whether the user is actively typing inside a HUD text field."""
-        if self._custom_instr_focused or self._input_has_text:
+        if self._input_has_text:
             return True
-        return bool(self._input_focused and (time.monotonic() - self._input_focus_ts) < 3.0)
+        now = time.monotonic()
+        if self._input_focused and (now - self._input_activity_ts) < 3.5:
+            return True
+        return bool(self._custom_instr_focused and (now - self._custom_instr_activity_ts) < 3.5)
+
+    def _has_open_popup(self) -> bool:
+        try:
+            return QApplication.activePopupWidget() is not None
+        except Exception:
+            return False
 
     def yield_focus_to_previous_window(self) -> bool:
         """Return Windows foreground focus from the HUD back to the user's active desktop window."""
         if not self.isVisible():
             return False
+        pref = self.preferred_external_hwnd()
         hwnd = yield_foreground_from_own_process(
             own_pid=os.getpid(),
-            preferred_hwnd=self._last_external_hwnd,
+            preferred_hwnd=pref,
             timeout_s=0.18,
         )
-        if hwnd > 0:
-            self._last_external_hwnd = hwnd
-            return True
-        return False
+        # Consume one-shot remembered HWND when no live foreground hook is running so it can never go stale
+        if not self._has_live_fg_tracker:
+            self._last_external_hwnd = 0
+            self._last_external_hwnd_ts = -1e9
+        return hwnd > 0
 
     def _yield_focus_if_not_typing(self) -> None:
-        if not self.is_user_typing_input():
+        if not self.is_user_typing_input() and not self._has_open_popup():
             self.yield_focus_to_previous_window()
 
     def _schedule_yield_focus(self) -> None:
         if self.isVisible():
-            QTimer.singleShot(0, self._yield_focus_if_not_typing)
+            QTimer.singleShot(25, self._yield_focus_if_not_typing)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # type: ignore[override]
         etype = event.type()
         if watched is self._input:
             if etype == QEvent.Type.FocusIn:
                 self._input_focused = True
-                self._input_focus_ts = time.monotonic()
+                self._input_activity_ts = time.monotonic()
             elif etype == QEvent.Type.FocusOut:
                 self._input_focused = False
-            elif (
-                etype == QEvent.Type.KeyPress
-                and isinstance(event, QKeyEvent)
-                and event.key() == Qt.Key.Key_Escape
-            ):
-                self._input.clearFocus()
-                self._input_focused = False
-                self.yield_focus_to_previous_window()
-                return True
+            elif etype == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+                if event.key() == Qt.Key.Key_Escape:
+                    self._input.clearFocus()
+                    self._input_focused = False
+                    self._input_activity_ts = -1e9
+                    self.yield_focus_to_previous_window()
+                    return True
+                self._input_activity_ts = time.monotonic()
         elif watched is self._custom_instr_input:
             if etype == QEvent.Type.FocusIn:
                 self._custom_instr_focused = True
+                self._custom_instr_activity_ts = time.monotonic()
             elif etype == QEvent.Type.FocusOut:
                 self._custom_instr_focused = False
-            elif (
-                etype == QEvent.Type.KeyPress
-                and isinstance(event, QKeyEvent)
-                and event.key() == Qt.Key.Key_Escape
-            ):
-                self._custom_instr_input.clearFocus()
-                self._custom_instr_focused = False
-                self.yield_focus_to_previous_window()
-                return True
+            elif etype == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+                if event.key() == Qt.Key.Key_Escape:
+                    self._custom_instr_input.clearFocus()
+                    self._custom_instr_focused = False
+                    self._custom_instr_activity_ts = -1e9
+                    self.yield_focus_to_previous_window()
+                    return True
+                self._custom_instr_activity_ts = time.monotonic()
         return super().eventFilter(watched, event)
 
     def focus_command_input(self) -> None:
         """Summon HUD to front and focus the command bar (e.g. via global Ctrl+Alt+Space hotkey)."""
         self.remember_external_foreground()
-        self._input_focus_ts = time.monotonic()
+        self._input_activity_ts = time.monotonic()
         self._input_focused = True
         self.show()
         self.raise_()
@@ -598,21 +659,38 @@ class SkydiveHudPill(QWidget):
 
     def _on_command_text_changed(self, text: str) -> None:
         self._input_has_text = bool(text.strip())
+        if self._input_focused:
+            self._input_activity_ts = time.monotonic()
+
+    def _on_custom_instr_text_changed(self, _text: str) -> None:
+        if self._custom_instr_focused:
+            self._custom_instr_activity_ts = time.monotonic()
 
     def _submit_text(self) -> None:
         text = self._input.text().strip()
+        self._input.clearFocus()
+        self._input_focused = False
+        self._input_activity_ts = -1e9
         if not text:
+            self._input_has_text = False
+            self.yield_focus_to_previous_window()
             return
         self._input.clear()
         self._input_has_text = False
-        self._input.clearFocus()
-        self._input_focused = False
         self.yield_focus_to_previous_window()
         self.command_submitted.emit(text)
 
     def _handle_resume_clicked(self) -> None:
+        self._input.clearFocus()
+        self._input_focused = False
         self.yield_focus_to_previous_window()
         self.resume_clicked.emit()
+
+    def _handle_stop_clicked(self) -> None:
+        self._input.clearFocus()
+        self._input_focused = False
+        self.stop_clicked.emit()
+        self._schedule_yield_focus()
 
     def _handle_clear_clicked(self) -> None:
         self.clear_overlay_clicked.emit()
@@ -647,6 +725,7 @@ class SkydiveHudPill(QWidget):
     def _on_custom_instructions_return(self) -> None:
         self._custom_instr_input.clearFocus()
         self._custom_instr_focused = False
+        self._custom_instr_activity_ts = -1e9
         self._schedule_yield_focus()
 
     def _on_speed_changed(self, raw_val: int) -> None:
@@ -670,6 +749,9 @@ class SkydiveHudPill(QWidget):
         )
         self.move(new_x, new_y)
         if not expanded:
+            self._custom_instr_input.clearFocus()
+            self._custom_instr_focused = False
+            self._custom_instr_activity_ts = -1e9
             self._schedule_yield_focus()
 
     # Smooth dragging on the HUD pill background
