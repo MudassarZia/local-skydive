@@ -328,4 +328,76 @@ def test_readonly_emails_and_local_text_delete_never_require_confirmation() -> N
     assert guard.evaluate(ActionSpec(type=ActionType.CLICK, x=200, y=200, target_description="Send button"), outlook, target_element_name="Send", target_control_type=50000).verdict == SafetyVerdict.CONFIRM
 
 
+def test_safe_edit_hotkeys_readonly_links_folders_scroll_and_delete_regression_guards() -> None:
+    guard = SafetyGuard(SafetyConfig(), own_pid=4242)
+    notepad = WindowContext(hwnd=10, pid=200, process_name="Notepad.exe", title="*Notes - Notepad")
+    chrome_gmail = WindowContext(
+        hwnd=20,
+        pid=300,
+        process_name="chrome.exe",
+        title="Inbox (3) - user@gmail.com - Gmail - Google Chrome",
+    )
+    explorer = WindowContext(hwnd=40, pid=500, process_name="explorer.exe", title="Documents - File Explorer")
+
+    # 1. Reversible text-editing and navigation hotkeys must NEVER trigger false confirmations
+    for act, win in (
+        (ActionSpec(type=ActionType.HOTKEY, keys=["backspace"], target_description="Delete last word"), notepad),
+        (ActionSpec(type=ActionType.HOTKEY, keys=["ctrl", "z"], target_description="Undo delete"), notepad),
+        (ActionSpec(type=ActionType.HOTKEY, keys=["ctrl", "x"], target_description="Remove selected text"), notepad),
+        (ActionSpec(type=ActionType.HOTKEY, keys=["ctrl", "w"], target_description="Close checkout tab"), chrome_gmail),
+        (ActionSpec(type=ActionType.HOTKEY, keys=["esc"], target_description="Remove popup"), chrome_gmail),
+    ):
+        dec = guard.evaluate(act, win)
+        assert dec.verdict == SafetyVerdict.ALLOW, f"False confirm on safe hotkey {act}: {dec}"
+
+    # 2. Read-only Hyperlinks, folders (Trash / Deleted Items), YouTube videos, possessive email refs, and Scroll -> ALLOW
+    for act, elem_name, ctype in (
+        (
+            ActionSpec(type=ActionType.CLICK, x=300, y=300, target_description="Stack Overflow result"),
+            "How to delete an account - Stack Overflow",
+            50005,
+        ),
+        (
+            ActionSpec(type=ActionType.CLICK, x=100, y=400, target_description="Open Trash folder"),
+            "Trash",
+            50005,
+        ),
+        (
+            ActionSpec(type=ActionType.CLICK, x=400, y=300, target_description="Open the YouTube video How to Delete Unused Files"),
+            "How to Delete Unused Files - YouTube",
+            50005,
+        ),
+        (
+            ActionSpec(type=ActionType.CLICK, x=400, y=300, target_description="Andrew's email about how to buy Skydive"),
+            "",
+            0,
+        ),
+    ):
+        dec = guard.evaluate(act, chrome_gmail, target_element_name=elem_name, target_control_type=ctype)
+        assert dec.verdict == SafetyVerdict.ALLOW, f"Read-only click falsely confirmed: {act} -> {dec}"
+
+    scroll_high = ActionSpec(type=ActionType.SCROLL, x=500, y=500, delta_y=-5, risk_hint="high")
+    assert guard.evaluate(scroll_high, chrome_gmail).verdict == SafetyVerdict.ALLOW
+
+    # 3. SAFETY REGRESSION GUARD: agent_typed_in_window MUST NOT bypass Delete confirmation
+    #    when focus is on a ListItem (file in Explorer or email in Chrome Gmail)!
+    del_file = ActionSpec(type=ActionType.HOTKEY, keys=["delete"], target_description="important.docx")
+    assert (
+        guard.evaluate(del_file, explorer, focused_control_type=50007, agent_typed_in_window=True).verdict
+        == SafetyVerdict.CONFIRM
+    )
+    del_email = ActionSpec(type=ActionType.HOTKEY, keys=["delete"], target_description="Selected email")
+    assert (
+        guard.evaluate(del_email, chrome_gmail, focused_control_type=50007, agent_typed_in_window=True).verdict
+        == SafetyVerdict.CONFIRM
+    )
+
+    # 4. Webmail Ctrl+Enter inside browser sends email -> MUST CONFIRM!
+    ctrl_enter = ActionSpec(type=ActionType.HOTKEY, keys=["ctrl", "enter"], target_description="Compose box")
+    dec_webmail = guard.evaluate(ctrl_enter, chrome_gmail)
+    assert dec_webmail.verdict == SafetyVerdict.CONFIRM
+    assert dec_webmail.rule_id == "confirm_comm_send"
+
+
+
 

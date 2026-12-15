@@ -173,3 +173,57 @@ def test_shifts_wide_list_row_clicks_out_of_hover_gutters_and_handles_flat_sibli
         desktop=desktop,
     )
     assert res_standalone.adjusted is False
+
+
+def test_right_gutter_unread_goal_and_hidpi_5k2k_left_gutter_retargeting() -> None:
+    # 1. Goal mentioning "unread emails" must NOT disable right-gutter hover-icon protection!
+    desktop_1080 = ScreenRegion(left=0, top=0, width=1920, height=1080)
+    wide_row = {
+        "name": "Andrew - Unread follow up",
+        "type": 50007,
+        "cx": 700,
+        "cy": 400,
+        "rect": (300, 370, 1100, 430),
+    }
+    res_unread = resolve_safe_click_target(
+        1080,
+        400,
+        target_description="Unread email from Andrew",
+        goal="Read my unread emails",
+        element_info=wide_row,
+        desktop=desktop_1080,
+    )
+    assert res_unread.adjusted is True
+    assert 500 <= res_unread.px <= 760
+
+    # 2. Explicit "mark as unread" intent STILL stays on the right gutter hover icon!
+    res_mark_unread = resolve_safe_click_target(
+        1080,
+        400,
+        target_description="Mark as unread",
+        goal="Mark Andrew's email as unread",
+        element_info=wide_row,
+        desktop=desktop_1080,
+    )
+    assert res_mark_unread.adjusted is False
+
+    # 3. 5120x2160 HiDPI email row (row_h=96): left avatar/checkbox gutter scales beyond 56px!
+    desktop_5k2k = ScreenRegion(left=0, top=0, width=5120, height=2160)
+    hidpi_row = {
+        "name": "Andrew - Skydive follow up",
+        "type": 50007,
+        "cx": 1200,
+        "cy": 500,
+        "rect": (400, 452, 2000, 548),
+    }
+    res_hidpi = resolve_safe_click_target(
+        468,  # +68px from left edge (sender avatar/checkbox at 200% DPI)
+        500,
+        target_description="Email from Andrew",
+        goal="Open email from Andrew",
+        element_info=hidpi_row,
+        desktop=desktop_5k2k,
+    )
+    assert res_hidpi.adjusted is True
+    assert res_hidpi.px >= 850
+

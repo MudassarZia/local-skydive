@@ -24,11 +24,13 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 CF_TEXT = 1
 CF_BITMAP = 2
 CF_METAFILEPICT = 3
+CF_OEMTEXT = 7
 CF_DIB = 8
 CF_PALETTE = 9
 CF_UNICODETEXT = 13
 CF_ENHMETAFILE = 14
 CF_HDROP = 15
+CF_LOCALE = 16
 CF_DIBV5 = 17
 CF_OWNERDISPLAY = 0x0080
 CF_DSPBITMAP = 0x0082
@@ -56,11 +58,57 @@ _NON_TEXT_CLIPBOARD_FORMATS: frozenset[int] = frozenset(
     }
 )
 
-# Legacy Windows console hosts where Ctrl+V may not paste consistently across configurations
-_NO_PASTE_PROCESSES: frozenset[str] = frozenset({"cmd.exe", "conhost.exe"})
+# Registered binary/file/embedded-object clipboard format names that must never be clobbered
+_NON_TEXT_REGISTERED_FORMAT_NAMES: frozenset[str] = frozenset(
+    {
+        "png",
+        "jfif",
+        "gif",
+        "image/png",
+        "image/jpeg",
+        "embed source",
+        "embedded object",
+        "filegroupdescriptor",
+        "filegroupdescriptorw",
+        "filecontents",
+        "shell idlist array",
+        "preferred dropeffect",
+    }
+)
+
+# Process-local OLE COM pointer / marshaling formats that must NEVER be copied & restored raw
+_UNSAFE_OLE_FORMAT_NAMES: frozenset[str] = frozenset(
+    {
+        "dataobject",
+        "ole private data",
+        "object descriptor",
+        "link source",
+        "link source descriptor",
+        "objectlink",
+        "ownerlink",
+        "native",
+        "enterprisedataprotectionid",
+    }
+)
+
+# Terminal/console hosts where Ctrl+V may be unbound or trigger multi-line paste modals
+_NO_PASTE_PROCESSES: frozenset[str] = frozenset(
+    {
+        "cmd.exe",
+        "conhost.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "windowsterminal.exe",
+        "wt.exe",
+        "mintty.exe",
+        "wezterm-gui.exe",
+        "alacritty.exe",
+        "hyper.exe",
+    }
+)
 
 _MAX_SAVED_CLIPBOARD_BYTES = 2 * 1024 * 1024  # 2 MiB safety cap for clipboard snapshot
-_CLIPBOARD_RESTORE_DELAY_S = 0.35
+_CLIPBOARD_RESTORE_DELAY_S = 0.50
 _CLIPBOARD_PASTE_MIN_LEN = 4
 
 # Input type constants
@@ -375,6 +423,8 @@ user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
 user32.SetClipboardData.restype = wintypes.HANDLE
 user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
 user32.RegisterClipboardFormatW.restype = wintypes.UINT
+user32.GetClipboardFormatNameW.argtypes = [wintypes.UINT, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClipboardFormatNameW.restype = ctypes.c_int
 user32.GetClipboardSequenceNumber.argtypes = []
 user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
 
@@ -460,13 +510,24 @@ def _open_clipboard_with_retry(attempts: int = 10, delay_s: float = 0.008) -> bo
     return False
 
 
-def _snapshot_text_safe_clipboard() -> list[tuple[int, bytes]] | None:
-    """Capture all HGLOBAL clipboard formats if clipboard is empty or text-only.
+def _clipboard_format_name(fmt: int) -> str:
+    """Return lowercase registered Win32 clipboard format name, or '' for standard formats."""
+    if fmt < 0xC000:
+        return ""
+    buf = ctypes.create_unicode_buffer(128)
+    nlen = int(user32.GetClipboardFormatNameW(fmt, buf, len(buf)) or 0)
+    return buf.value.strip().lower() if nlen > 0 else ""
 
-    Returns None if the clipboard holds non-text binary/image/file data (e.g. screenshot or files)
-    or exceeds `_MAX_SAVED_CLIPBOARD_BYTES` so clipboard paste gracefully falls back to keystrokes.
+
+def _snapshot_text_safe_clipboard() -> list[tuple[int, bytes]] | None:
+    """Capture safe text-oriented HGLOBAL clipboard formats if clipboard is empty or text-only.
+
+    Returns None if the clipboard holds non-text binary/image/file/embedded-object data or exceeds
+    `_MAX_SAVED_CLIPBOARD_BYTES` so clipboard paste gracefully falls back to keystrokes.
+    Skips process-local OLE COM pointer formats (`DataObject`, `Ole Private Data`, etc.) and
+    harmless 0-byte marker tags so restored clipboards never contain stale COM pointers.
     """
-    formats: list[int] = []
+    formats: list[tuple[int, str]] = []
     fmt = 0
     while True:
         fmt = int(user32.EnumClipboardFormats(fmt))
@@ -474,18 +535,28 @@ def _snapshot_text_safe_clipboard() -> list[tuple[int, bytes]] | None:
             break
         if fmt in _NON_TEXT_CLIPBOARD_FORMATS:
             return None
-        formats.append(fmt)
+        fname = _clipboard_format_name(fmt)
+        if fname in _NON_TEXT_REGISTERED_FORMAT_NAMES:
+            return None
+        formats.append((fmt, fname))
 
+    has_unicode = any(f == CF_UNICODETEXT for f, _ in formats)
     snapshot: list[tuple[int, bytes]] = []
     total_bytes = 0
-    for f in formats:
-        if f in _HISTORY_EXCLUSION_FORMATS:
+    for f, fname in formats:
+        if f in _HISTORY_EXCLUSION_FORMATS or fname in _UNSAFE_OLE_FORMAT_NAMES:
+            continue
+        # Windows auto-synthesizes CF_TEXT / CF_OEMTEXT cleanly from CF_UNICODETEXT + CF_LOCALE
+        if has_unicode and f in {CF_TEXT, CF_OEMTEXT}:
             continue
         handle = user32.GetClipboardData(f)
         if not handle:
             continue
         size = int(kernel32.GlobalSize(handle))
-        if size <= 0 or total_bytes + size > _MAX_SAVED_CLIPBOARD_BYTES:
+        if size <= 0:
+            # Skip harmless 0-byte marker formats (e.g. VS Code / editor line-copy tags)
+            continue
+        if total_bytes + size > _MAX_SAVED_CLIPBOARD_BYTES:
             return None
         ptr = kernel32.GlobalLock(handle)
         if not ptr:
@@ -655,6 +726,16 @@ def _send_inputs(inputs: list[INPUT]) -> int:
     return int(user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT)))
 
 
+def _focused_input_state() -> tuple[int, bool, str | None]:
+    """Query `(control_type, is_password, value_or_none)` for the focused UIA input (~1-3ms)."""
+    try:
+        from local_skydive.control.window_info import get_focused_uia_input_state
+
+        return get_focused_uia_input_state(timeout_ms=35)
+    except Exception:
+        return 0, False, None
+
+
 class Win32Controller:
     """High-speed, smooth, interruptible Windows mouse & keyboard executor."""
 
@@ -664,11 +745,13 @@ class Win32Controller:
         abort_check: Callable[[], bool] | None = None,
         on_cursor_step: Callable[[int, int], None] | None = None,
         cursor_pos_getter: Callable[[], tuple[int, int]] | None = None,
+        focused_input_state_getter: Callable[[], tuple[int, bool, str | None]] | None = None,
     ) -> None:
         self.config = config or ControlConfig()
         self._abort_check = abort_check
         self._on_cursor_step = on_cursor_step
         self._get_cursor_pos = cursor_pos_getter or get_cursor_position
+        self._get_focused_input_state = focused_input_state_getter or _focused_input_state
         self.last_error: str = ""
 
     def _aborted(self) -> bool:
@@ -700,12 +783,19 @@ class Win32Controller:
             if self._jump_mouse(px, py, mapper) == 0:
                 self.last_error = f"SendInput rejected mouse move to ({px},{py})"
                 return False
-            time.sleep(0.008)
-            if self._aborted():
-                return False
             ax, ay = self._get_cursor_pos()
             moved = math.hypot(ax - start_x, ay - start_y)
             rem = math.hypot(px - ax, py - ay)
+            if (dist >= 8.0 and moved < 1.0 and rem > 6.0) or (
+                dist >= 16.0 and rem > 24.0 and moved < max(4.0, dist * 0.15)
+            ):
+                # Give DWM/kernel a brief beat before concluding cursor is frozen (UIPI / lock)
+                time.sleep(0.005)
+                if self._aborted():
+                    return False
+                ax, ay = self._get_cursor_pos()
+                moved = math.hypot(ax - start_x, ay - start_y)
+                rem = math.hypot(px - ax, py - ay)
             if moved >= 1.0 and self._on_cursor_step:
                 self._on_cursor_step(ax, ay)
             if (dist >= 8.0 and moved < 1.0 and rem > 6.0) or (
@@ -922,70 +1012,75 @@ class Win32Controller:
                 continue
             code = ord(ch)
             units = ch.encode("utf-16-le")
-            for idx in range(0, len(units), 2):
-                u16 = int.from_bytes(units[idx : idx + 2], "little")
-                if delay_s >= 0.008:
-                    # Separate DOWN and UP slightly so TSF/RichEdit message loops never coalesce packets
-                    if (
-                        _send_inputs(
-                            [
-                                INPUT(
-                                    type=INPUT_KEYBOARD,
-                                    ki=KEYBDINPUT(wVk=0, wScan=u16, dwFlags=KEYEVENTF_UNICODE),
-                                )
-                            ]
-                        )
-                        == 0
-                    ):
-                        self.last_error = "SendInput rejected keyboard Unicode input"
-                        return False
-                    time.sleep(0.002)
-                    if (
-                        _send_inputs(
-                            [
-                                INPUT(
-                                    type=INPUT_KEYBOARD,
-                                    ki=KEYBDINPUT(
-                                        wVk=0,
-                                        wScan=u16,
-                                        dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                                    ),
-                                )
-                            ]
-                        )
-                        == 0
-                    ):
-                        self.last_error = "SendInput rejected keyboard Unicode keyup"
-                        return False
-                else:
-                    sent = _send_inputs(
-                        [
-                            INPUT(
-                                type=INPUT_KEYBOARD,
-                                ki=KEYBDINPUT(wVk=0, wScan=u16, dwFlags=KEYEVENTF_UNICODE),
-                            ),
-                            INPUT(
-                                type=INPUT_KEYBOARD,
-                                ki=KEYBDINPUT(
-                                    wVk=0,
-                                    wScan=u16,
-                                    dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                                ),
-                            ),
-                        ]
+            u16_list = [int.from_bytes(units[idx : idx + 2], "little") for idx in range(0, len(units), 2)]
+            if delay_s >= 0.008:
+                # Send all UTF-16 code units (including surrogate pairs) DOWN together, brief pause, then UP together
+                downs = [
+                    INPUT(
+                        type=INPUT_KEYBOARD,
+                        ki=KEYBDINPUT(wVk=0, wScan=u16, dwFlags=KEYEVENTF_UNICODE),
                     )
-                    if sent == 0:
-                        self.last_error = "SendInput rejected keyboard Unicode input"
-                        return False
+                    for u16 in u16_list
+                ]
+                if _send_inputs(downs) == 0:
+                    self.last_error = "SendInput rejected keyboard Unicode input"
+                    return False
+                time.sleep(0.002)
+                ups = [
+                    INPUT(
+                        type=INPUT_KEYBOARD,
+                        ki=KEYBDINPUT(
+                            wVk=0,
+                            wScan=u16,
+                            dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        ),
+                    )
+                    for u16 in u16_list
+                ]
+                if _send_inputs(ups) == 0:
+                    self.last_error = "SendInput rejected keyboard Unicode keyup"
+                    return False
+            else:
+                batch = [
+                    INPUT(
+                        type=INPUT_KEYBOARD,
+                        ki=KEYBDINPUT(wVk=0, wScan=u16, dwFlags=KEYEVENTF_UNICODE),
+                    )
+                    for u16 in u16_list
+                ] + [
+                    INPUT(
+                        type=INPUT_KEYBOARD,
+                        ki=KEYBDINPUT(
+                            wVk=0,
+                            wScan=u16,
+                            dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        ),
+                    )
+                    for u16 in u16_list
+                ]
+                if _send_inputs(batch) == 0:
+                    self.last_error = "SendInput rejected keyboard Unicode input"
+                    return False
             if delay_s > 0 and code:
                 time.sleep(delay_s)
         return not self._aborted()
 
     def _try_paste_segment(self, segment: str) -> bool:
-        """Atomically paste `segment` via Ctrl+V while preserving user clipboard & Win+V history."""
+        """Atomically paste `segment` via Ctrl+V while preserving user clipboard & Win+V history.
+
+        Bypasses clipboard on password fields (security + avoids paste-blocked login forms) and
+        verifies UIA ValuePattern change when supported so `onpaste="return false"` inputs
+        automatically fall back to paced Unicode typing.
+        """
         if not self.config.use_clipboard_paste or len(segment) < _CLIPBOARD_PASTE_MIN_LEN:
             return False
         if _foreground_process_name() in _NO_PASTE_PROCESSES:
+            return False
+        try:
+            _ctype, is_password, before_val = self._get_focused_input_state()
+        except Exception:
+            is_password, before_val = False, None
+        if is_password:
             return False
         seq = _clipboard_paste_mgr.stage_text(segment)
         if seq is None:
@@ -994,7 +1089,36 @@ class Win32Controller:
             ok = self.hotkey(["ctrl", "v"])
             if ok and not self._aborted():
                 time.sleep(0.055)
-            return bool(ok and not self._aborted())
+            if not ok or self._aborted():
+                return False
+            # If focused input exposes UIA ValuePattern, verify paste actually mutated it
+            if before_val is not None:
+                seg_probe = segment.replace("\r\n", "\n").strip()
+                try:
+                    _, _, after_val = self._get_focused_input_state()
+                except Exception:
+                    after_val = None
+                if (
+                    after_val is not None
+                    and after_val == before_val
+                    and seg_probe
+                    and seg_probe not in after_val
+                ):
+                    # Give slow Electron/browser tabs one extra beat before declaring paste blocked
+                    time.sleep(0.04)
+                    if self._aborted():
+                        return False
+                    try:
+                        _, _, after_val2 = self._get_focused_input_state()
+                    except Exception:
+                        after_val2 = None
+                    if (
+                        after_val2 is not None
+                        and after_val2 == before_val
+                        and seg_probe not in after_val2
+                    ):
+                        return False
+            return True
         finally:
             _clipboard_paste_mgr.schedule_restore(seq)
 
@@ -1067,7 +1191,7 @@ class Win32Controller:
                     return False
                 pressed.append((vk, scan))
             if not self._aborted():
-                time.sleep(0.015)
+                time.sleep(0.008 if self.config.speed_mode == "fastest" else 0.015)
             return not self._aborted()
         finally:
             if pressed:

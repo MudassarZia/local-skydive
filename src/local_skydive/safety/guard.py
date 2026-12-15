@@ -73,11 +73,35 @@ EMAIL_CLIENT_PROCESSES: frozenset[str] = frozenset(
     }
 )
 
+# Web browser processes where webmail tabs also send immediately on Ctrl+Enter
+_BROWSER_PROCESSES: frozenset[str] = frozenset(
+    {
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "arc.exe",
+    }
+)
+
+_WEBMAIL_TITLE_RE = re.compile(
+    r"\b(?:gmail|outlook|proton\s*mail|yahoo\s*mail|fastmail|icloud\s*mail|webmail)\b|\s-\s*mail\s*-",
+    re.IGNORECASE,
+)
+
 # Combined communication processes (exported for compatibility)
 COMMUNICATION_PROCESSES: frozenset[str] = INSTANT_SEND_PROCESSES | EMAIL_CLIENT_PROCESSES
 
 # UIA control types representing text editing fields where plain Delete is local reversible editing
 _TEXT_EDIT_CONTROL_TYPES: frozenset[int] = frozenset({50004, 50030})  # Edit, Document
+
+# UIA control types representing discrete items/controls (files, emails, buttons, tabs) where
+# plain Delete deletes an item rather than a character of text—never overridden by agent_typed_in_window
+_NON_TEXT_ITEM_CONTROL_TYPES: frozenset[int] = frozenset(
+    {50000, 50002, 50005, 50007, 50011, 50019, 50024, 50029}
+)
 
 # Action descriptions clearly referring to local reversible text editing (not deleting files/emails)
 _TEXT_EDIT_DESC_RE = re.compile(
@@ -114,32 +138,53 @@ _NO_REPLY_TOKEN_RE = re.compile(
     re.IGNORECASE,
 )
 
-# UIA control types representing content rows, tabs, text spans, or groups (NOT action buttons)
+# UIA control types representing content rows, links, tabs, text spans, or groups (NOT action buttons)
 _CONTENT_ROW_CONTROL_TYPES: frozenset[int] = frozenset(
-    {50007, 50019, 50020, 50024, 50026, 50029, 50030}  # ListItem, TabItem, Text, TreeItem, Group, DataItem, Document
+    {
+        50005,  # Hyperlink
+        50007,  # ListItem
+        50019,  # TabItem
+        50020,  # Text
+        50024,  # TreeItem
+        50025,  # Custom
+        50026,  # Group
+        50029,  # DataItem
+        50030,  # Document
+        50033,  # Pane
+    }
+)
+
+# Read-only mailbox / folder navigation labels (clicking to view is read-only; dragging onto Trash still confirms!)
+_READONLY_FOLDER_LABEL_RE = re.compile(
+    r"^(?:(?:open|go\s+to|view|check|click(?:\s+on)?|switch\s+to|show)\s+)?"
+    r"(?:the\s+)?(?:trash|deleted\s+items|bin|recycle\s*bin|junk|spam|sent(?:\s+(?:mail|items))?|"
+    r"drafts|archive|inbox|starred|all\s+mail|subscriptions|orders|purchases)"
+    r"(?:\s+(?:folder|tab|mailbox|page|list|section))?$",
+    re.IGNORECASE,
 )
 
 # Descriptions clearly referring to opening/viewing a read-only content item or folder rather than an action button
 _PASSIVE_CONTENT_DESC_RE = re.compile(
     r"(?:"
-    r"^(?:(?:open|read|view|click(?:\s+on)?|expand|select|switch\s+to|go\s+to|check|look\s+at)\s+)?"
-    r"(?:the\s+|first\s+|second\s+|third\s+|next\s+|previous\s+|an?\s+)?"
-    r"(?:unread\s+|pinned\s+|recent\s+|new\s+|latest\s+|top\s+)?"
-    r"(?:email|e-mail|mail|message|conversation|thread|notification|file|document|tab|article|row|entry|folder|inbox|video|link|post|page)"
-    r"(?:\s+(?:from|about|by|with|titled|named|subject|regarding|in|on)\b|\s*:|$)"
+    r"^(?:(?:open|read|view|click(?:\s+on)?|expand|select|switch\s+to|go\s+to|check|look\s+at|play|watch)\s+)?"
+    r"(?:(?:[a-z0-9_.-]+(?:'s|s')|\bthe|\bfirst|\bsecond|\bthird|\bnext|\bprevious|\ban?|\bunread|\bpinned|\brecent|\bnew|\blatest|\btop|\byoutube|\bchrome|\bedge|\bgmail|\boutlook|\breddit|\bstack\s*overflow|\bnews|\bblog|\bsearch)\s+){0,4}"
+    r"(?:email|e-mail|mail|message|conversation|thread|notification|file|document|tab|article|row|entry|folder|inbox|video|link|post|page|result)"
+    r"(?:\s+(?:from|about|by|with|titled|named|subject|regarding|in|on|how|for|to)\b|\s*:|\s+['\"\w]|$)"
     r"|"
-    r"\b(?:email|e-mail|mail\s+item|mail\s+row|conversation|thread|notification|inbox|folder|article|tab|blog\s+post|reddit\s+post|news\s+post|search\s+result)\s*$"
+    r"\b(?:email|e-mail|mail\s+item|mail\s+row|conversation|thread|notification|inbox|folder|article|tab|video|blog\s+post|reddit\s+post|news\s+post|search\s+result|stack\s*overflow\s+result)\s*$"
     r")",
     re.IGNORECASE,
 )
 _EXPLICIT_ACTION_CONTROL_RE = re.compile(
     r"(?:"
-    r"\b(?:button|btn|icon|menu\s*item|option|checkbox|check\s*box|toggle|trash|recycle\s*bin)\b"
+    r"\b(?:button|btn|icon|menu\s*item|option|checkbox|check\s*box|toggle)\b"
+    r"|"
+    r"\b(?:empty\s+(?:trash|recycle\s*bin)|move\s+to\s+trash|trash\s+(?:icon|button|btn))\b"
     r"|"
     r"^(?:(?:click(?:\s+on)?|press|tap|hit)\s+)?(?:the\s+)?"
     r"(?:send\s+(?:email|mail|message|now|payment|form)|"
     r"delete\s+(?:email|file|item|forever|account|message)|"
-    r"place\s+order|buy\s+now|checkout|pay\s+now|permanently\s+delete)\b"
+    r"permanently\s+delete|place\s+order|buy\s+now|checkout|pay\s+now)\b"
     r")",
     re.IGNORECASE,
 )
@@ -159,22 +204,27 @@ def _is_passive_content_description(desc: str) -> bool:
         return False
     if _EXPLICIT_ACTION_CONTROL_RE.search(clean):
         return False
+    if _READONLY_FOLDER_LABEL_RE.match(clean):
+        return True
     return bool(_PASSIVE_CONTENT_DESC_RE.search(clean))
 
 
 def _is_passive_content_element(element_name: str, control_type: int) -> bool:
-    """Return True if a UIA content element (ListItem/TabItem/Text/Group/etc.) is content, not an action button."""
+    """Return True if a UIA content element (ListItem/Hyperlink/TabItem/Text/Group/etc.) is content, not an action button."""
     if control_type not in _CONTENT_ROW_CONTROL_TYPES:
         return False
-    words = re.findall(r"[a-z0-9]+", (element_name or "").lower())
-    # Long multi-word content names (e.g. email subjects, article headings, browser tabs) are read-only previews;
-    # short 1-3 word names like "Delete", "Send", "Trash" on a ListItem/TreeItem still get checked for action verbs.
+    clean = (element_name or "").strip()
+    if not clean:
+        return False
+    if _EXPLICIT_ACTION_CONTROL_RE.search(clean):
+        return False
+    words = re.findall(r"[a-z0-9]+", clean.lower())
+    # Long multi-word content names (email subjects, article/video titles, browser tabs, search links)
+    # are read-only previews; short 1-3 word names like "Delete", "Send", "Sign in" still get checked.
     if len(words) > 3:
         return True
     # Static Text/Document/Group nodes without explicit destructive/send button phrases are passive content
-    if control_type in {50020, 50026, 50030} and len(words) >= 2:
-        return not bool(_EXPLICIT_ACTION_CONTROL_RE.search(element_name or ""))
-    return False
+    return control_type in {50020, 50026, 50030} and len(words) >= 2
 
 
 def _is_text_edit_description(desc: str) -> bool:
@@ -300,7 +350,93 @@ _KEY_CANONICAL_MAP: dict[str, str] = {
     "shift_r": "shift",
     "left_shift": "shift",
     "right_shift": "shift",
+    "back_space": "backspace",
+    "bksp": "backspace",
+    "bs": "backspace",
+    "escape": "esc",
+    "arrow_left": "left",
+    "left_arrow": "left",
+    "arrowleft": "left",
+    "leftarrow": "left",
+    "arrow_right": "right",
+    "right_arrow": "right",
+    "arrowright": "right",
+    "rightarrow": "right",
+    "arrow_up": "up",
+    "up_arrow": "up",
+    "arrowup": "up",
+    "uparrow": "up",
+    "arrow_down": "down",
+    "down_arrow": "down",
+    "arrowdown": "down",
+    "downarrow": "down",
+    "page_up": "pageup",
+    "pgup": "pageup",
+    "pg_up": "pageup",
+    "page_down": "pagedown",
+    "pgdn": "pagedown",
+    "pg_dn": "pagedown",
 }
+
+# Reversible local text-editing and read-only navigation hotkeys that must NEVER falsely trigger
+# confirmation just because target_description mentions words like "delete typo" or "checkout tab".
+_SAFE_NAV_OR_EDIT_KEYS: frozenset[str] = frozenset(
+    {
+        "backspace",
+        "esc",
+        "tab",
+        "left",
+        "right",
+        "up",
+        "down",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "f5",
+        "f11",
+    }
+)
+_SAFE_NAV_OR_EDIT_CHORDS: frozenset[frozenset[str]] = frozenset(
+    {
+        frozenset({"ctrl", "z"}),
+        frozenset({"ctrl", "y"}),
+        frozenset({"ctrl", "shift", "z"}),
+        frozenset({"ctrl", "a"}),
+        frozenset({"ctrl", "c"}),
+        frozenset({"ctrl", "x"}),
+        frozenset({"ctrl", "v"}),
+        frozenset({"ctrl", "f"}),
+        frozenset({"ctrl", "h"}),
+        frozenset({"ctrl", "w"}),
+        frozenset({"ctrl", "t"}),
+        frozenset({"ctrl", "l"}),
+        frozenset({"ctrl", "r"}),
+        frozenset({"ctrl", "tab"}),
+        frozenset({"ctrl", "shift", "tab"}),
+        frozenset({"ctrl", "pageup"}),
+        frozenset({"ctrl", "pagedown"}),
+        frozenset({"ctrl", "backspace"}),
+        frozenset({"alt", "left"}),
+        frozenset({"alt", "right"}),
+        frozenset({"alt", "f4"}),
+        frozenset({"shift", "tab"}),
+    }
+)
+
+
+def _is_safe_edit_or_nav_hotkey(canonical_keys: frozenset[str]) -> bool:
+    """Return True if a key chord is strictly local reversible text editing or read-only navigation."""
+    if not canonical_keys:
+        return False
+    if canonical_keys in _SAFE_NAV_OR_EDIT_CHORDS:
+        return True
+    non_mods = canonical_keys - {"ctrl", "shift", "alt"}
+    if len(non_mods) == 1:
+        key = next(iter(non_mods))
+        if key in _SAFE_NAV_OR_EDIT_KEYS and "alt" not in canonical_keys:
+            return True
+    return False
 
 # Pure OS-shell launcher/switcher hotkeys intercepted by Windows Shell / DWM rather than the foreground app.
 # These never type into a focused terminal or modify Local Skydive's HUD, so having PowerShell or the HUD
@@ -595,26 +731,35 @@ class SafetyGuard:
 
         # 5. Interactive confirmation gates for genuinely high-stakes / external / irreversible operations
         if self.config.confirm_high_stakes:
+            # Scrolling is strictly read-only viewing and must never trigger confirmation prompts
+            if action.type == ActionType.SCROLL:
+                return SafetyDecision(verdict=SafetyVerdict.ALLOW, reason="Read-only scroll")
+
             keys_lower = {k.strip().lower().replace("-", "_").replace(" ", "_") for k in action.keys}
             canonical_keys = canonicalize_hotkey(action.keys) if action.keys else frozenset()
 
             # Delete hotkey: Shift+Delete (permanent bypass-Recycle-Bin) always confirms.
-            # Plain Delete inside an active text editor (Edit/Document control, a window where the
-            # agent just typed, or an explicit text-editing target_description) is reversible local
-            # text editing and must NOT nag the user!
-            is_text_edit_delete = (
-                action.type == ActionType.HOTKEY
-                and bool(keys_lower & {"delete", "del", "forward_delete"})
-                and "shift" not in canonical_keys
-                and (
-                    focused_control_type in _TEXT_EDIT_CONTROL_TYPES
-                    or agent_typed_in_window
-                    or _is_text_edit_description(action.target_description)
-                )
-            )
-            if action.type == ActionType.HOTKEY and bool(
+            # Plain Delete inside an active text editor (Edit/Document control, or fallback when UIA
+            # is unavailable and the agent typed in a non-Explorer window or described local text edit)
+            # is reversible local editing; known non-text item controls (ListItem/TreeItem/DataItem
+            # in Explorer or Gmail) ALWAYS confirm even if the agent previously typed in that window!
+            is_delete_hotkey = action.type == ActionType.HOTKEY and bool(
                 keys_lower & {"delete", "del", "forward_delete"}
-            ) and not is_text_edit_delete:
+            )
+            if is_delete_hotkey and "shift" not in canonical_keys:
+                if focused_control_type in _TEXT_EDIT_CONTROL_TYPES:
+                    is_text_edit_delete = True
+                elif focused_control_type in _NON_TEXT_ITEM_CONTROL_TYPES:
+                    is_text_edit_delete = False
+                else:
+                    is_text_edit_delete = (
+                        (agent_typed_in_window and proc != "explorer.exe")
+                        or _is_text_edit_description(action.target_description)
+                    )
+            else:
+                is_text_edit_delete = False
+
+            if is_delete_hotkey and not is_text_edit_delete:
                 return SafetyDecision(
                     verdict=SafetyVerdict.CONFIRM,
                     rule_id="confirm_delete_hotkey",
@@ -622,8 +767,12 @@ class SafetyGuard:
                     requires_summary=f"Press {'+'.join(action.keys)} in {title or proc or 'active app'}?",
                 )
 
+            is_safe_hotkey = action.type == ActionType.HOTKEY and (
+                is_text_edit_delete or _is_safe_edit_or_nav_hotkey(canonical_keys)
+            )
+
             # Pressing Enter (or typing an embedded newline) in an instant-messaging app sends immediately;
-            # in email clients (Outlook/Thunderbird), Ctrl+Enter sends while plain Enter/newline is drafting/reading!
+            # in email clients and browser webmail, Ctrl+Enter sends while plain Enter/newline is drafting/reading!
             if proc in INSTANT_SEND_PROCESSES and (
                 (action.type == ActionType.TYPE_TEXT and (action.press_enter or "\n" in action.text))
                 or (
@@ -638,8 +787,11 @@ class SafetyGuard:
                     requires_summary=f"Send message in {title or window.process_name}?",
                 )
 
+            is_email_surface = proc in EMAIL_CLIENT_PROCESSES or (
+                proc in _BROWSER_PROCESSES and bool(_WEBMAIL_TITLE_RE.search(title))
+            )
             if (
-                proc in EMAIL_CLIENT_PROCESSES
+                is_email_surface
                 and action.type == ActionType.HOTKEY
                 and "ctrl" in canonical_keys
                 and bool(keys_lower & {"enter", "return", "ret", "cr"})
@@ -647,14 +799,23 @@ class SafetyGuard:
                 return SafetyDecision(
                     verdict=SafetyVerdict.CONFIRM,
                     rule_id="confirm_comm_send",
-                    reason=f"Sending an email via Ctrl+Enter in {window.process_name}.",
+                    reason=f"Sending an email via Ctrl+Enter in {title or window.process_name}.",
                     requires_summary=f"Send email in {title or window.process_name}?",
                 )
 
             # Pattern checks on target description / UIA element / text
             is_simple_click = action.type in {ActionType.CLICK, ActionType.DOUBLE_CLICK}
+            is_readonly_folder_click = is_simple_click and (
+                _READONLY_FOLDER_LABEL_RE.match((action.target_description or "").strip()) is not None
+                or (
+                    bool(target_element_name)
+                    and _READONLY_FOLDER_LABEL_RE.match(target_element_name.strip()) is not None
+                    and not _EXPLICIT_ACTION_CONTROL_RE.search(action.target_description or "")
+                )
+            )
             is_passive_read_click = is_simple_click and (
-                _is_passive_content_description(action.target_description)
+                is_readonly_folder_click
+                or _is_passive_content_description(action.target_description)
                 or (
                     bool(target_element_name)
                     and _is_passive_content_element(target_element_name, target_control_type)
@@ -662,8 +823,8 @@ class SafetyGuard:
                 )
             )
 
-            # High risk hint from model itself (ignore spurious high-risk on clearly read-only opens or local text edits)
-            if action.risk_hint == "high" and not is_text_edit_delete and not is_passive_read_click:
+            # High risk hint from model itself (ignore spurious high-risk on clearly read-only opens or safe edits)
+            if action.risk_hint == "high" and not is_safe_hotkey and not is_passive_read_click:
                 return SafetyDecision(
                     verdict=SafetyVerdict.CONFIRM,
                     rule_id="confirm_model_high_risk",
@@ -676,14 +837,14 @@ class SafetyGuard:
                 ActionType.DOUBLE_CLICK,
                 ActionType.HOTKEY,
                 ActionType.DRAG,
-            } and not is_text_edit_delete:
+            } and not is_safe_hotkey and not is_readonly_folder_click:
                 parts_to_scan: list[str] = []
                 # Do not false-trigger on words inside an email/file/article subject being opened/viewed
                 if action.target_description and not (
                     is_simple_click and _is_passive_content_description(action.target_description)
                 ):
                     parts_to_scan.append(_sanitize_target_text(action.target_description))
-                # Content elements (email subjects, article headings, tabs) are read-only previews, not buttons
+                # Content elements (email subjects, article headings, links, tabs) are read-only previews, not buttons
                 if target_element_name and not (
                     is_simple_click and _is_passive_content_element(target_element_name, target_control_type)
                 ):

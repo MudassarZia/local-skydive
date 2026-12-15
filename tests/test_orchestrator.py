@@ -1252,5 +1252,87 @@ def test_stop_commands_continuous_motion_autocompletion_uipi_self_delete_and_ove
     assert "Currently visible on your screen overlay" not in turn4_prompt
 
 
+def test_overlay_note_expiry_text_speech_dedup_chained_redirect_and_explorer_typed_guard() -> None:
+    cfg = AppConfig()
+    cfg.control.action_gap_ms = 0
+    screen = _FakeScreen()
+    ctrl = _FakeController()
+
+    # 1. Timed non-persistent TEXT annotation expires automatically AND suppresses non-substring speech!
+    spoken: list[str] = []
+    vlm_exp = _SequenceVLM(
+        [
+            '{"annotations":[{"kind":"text","x":500,"y":400,"text":"Yes!","duration_ms":300,"persistent":false}],"speech":"I can hear you loud and clear.","actions":[],"status":"done"}',
+            '{"actions":[],"status":"done"}',
+        ]
+    )
+    orch = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_exp,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(on_speech=spoken.append),
+        window_provider=lambda **_: WindowContext(hwnd=10, pid=50, process_name="chrome.exe", title="Chrome"),
+    )
+    orch.run_task("Can you hear me?")
+    # Explicit TEXT annotation replaces speech completely so duplicate overlapping text is never shown!
+    assert spoken == []
+    time.sleep(0.36)
+    orch.run_task("Next turn")
+    turn2_prompt = str(vlm_exp.received_messages[1][1]["content"][0]["text"])
+    assert "Currently visible on your screen overlay" not in turn2_prompt
+
+    # 2. Chained live voice redirects preserve root goal context instead of erasing it!
+    vlm_redir = _SequenceVLM(
+        [
+            '{"actions":[{"type":"wait","seconds":0.05}],"status":"continue"}',
+            '{"actions":[{"type":"wait","seconds":0.05}],"status":"continue"}',
+            '{"actions":[],"status":"done"}',
+        ],
+        delay_s=0.12,
+    )
+    orch_redir = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_redir,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        window_provider=lambda **_: WindowContext(hwnd=10, pid=50, process_name="chrome.exe", title="YouTube"),
+    )
+    threading.Timer(0.04, lambda: orch_redir.submit_user_input("write it in notepad", source="voice")).start()
+    threading.Timer(0.18, lambda: orch_redir.submit_user_input("keep it simple", source="voice")).start()
+    orch_redir.run_task("Transcribe the YouTube video")
+    final_prompt = str(vlm_redir.received_messages[-1][1]["content"][0]["text"])
+    assert "Transcribe the YouTube video" in final_prompt
+    assert "keep it simple" in final_prompt
+
+    # 3. Typing in Explorer search box does NOT allow bypassing Delete confirmation on Explorer files!
+    confirm_reqs: list[ConfirmationRequest] = []
+    vlm_exp_del = _SequenceVLM(
+        [
+            '{"actions":[{"type":"type_text","text":"report"}],"status":"continue"}',
+            '{"actions":[{"type":"hotkey","keys":["delete"],"target_description":"report.docx"}],"status":"done"}',
+        ]
+    )
+    ctrl_exp = _FakeController()
+    orch_exp = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_exp_del,  # type: ignore[arg-type]
+        controller=ctrl_exp,  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(
+            on_confirmation_request=lambda req: (
+                confirm_reqs.append(req),
+                threading.Timer(0.02, lambda: orch_exp.resolve_confirmation(False)).start(),
+            )
+        ),
+        window_provider=lambda **_: WindowContext(hwnd=77, pid=90, process_name="explorer.exe", title="Documents"),
+    )
+    orch_exp.run_task("Search report then delete it")
+    assert len(confirm_reqs) == 1
+    assert confirm_reqs[0].decision.rule_id == "confirm_delete_hotkey"
+    assert ("hotkey", ["delete"]) not in ctrl_exp.events
+
+
+
 
 

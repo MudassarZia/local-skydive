@@ -610,22 +610,41 @@ class SkydiveOverlayCanvas(QWidget):
         y = max(margin, min(self.height() - th - margin, cy - th / 2.0))
         rect = QRectF(x, y, tw, th)
 
-        # Clean translucent backdrop for readability over busy desktop apps
-        bg = QColor(12, 16, 26, int((208 if boxed else 148) * fade))
-        painter.setBrush(QBrush(bg))
-        if boxed:
-            border = QColor(self._theme.accent)
-            border.setAlpha(int(175 * fade))
-            painter.setPen(QPen(border, 1.8 * scale))
-        else:
-            painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(rect, 12.0 * min(1.5, scale), 12.0 * min(1.5, scale))
+        use_backdrop = boxed or base_pt < 48
+        if use_backdrop:
+            # Clean translucent backdrop for compact notes and ephemeral Skydive screen replies
+            bg = QColor(12, 16, 26, int((208 if boxed else 148) * fade))
+            painter.setBrush(QBrush(bg))
+            if boxed:
+                border = QColor(self._theme.accent)
+                border.setAlpha(int(175 * fade))
+                painter.setPen(QPen(border, 1.8 * scale))
+            else:
+                painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(rect, 12.0 * min(1.5, scale), 12.0 * min(1.5, scale))
 
         text_rect = rect.adjusted(pad_x * 0.5, pad_y * 0.5, -pad_x * 0.5, -pad_y * 0.5)
-        # Subtle crisp drop shadow so colored/large text pops clearly
-        shadow = QColor(0, 0, 0, int(190 * fade))
+        if not use_backdrop:
+            # Borderless giant Skydive-style text: crisp dark outline halo + drop shadow for contrast over any app
+            outline = QColor(0, 0, 0, int(195 * fade))
+            painter.setPen(outline)
+            halo = max(2.0, scaled_pt * 0.032)
+            for dx, dy in (
+                (-halo, 0.0),
+                (halo, 0.0),
+                (0.0, -halo),
+                (0.0, halo),
+                (-halo * 0.72, -halo * 0.72),
+                (halo * 0.72, -halo * 0.72),
+                (-halo * 0.72, halo * 0.72),
+                (halo * 0.72, halo * 0.72),
+            ):
+                painter.drawText(text_rect.translated(dx, dy), flags, text)
+
+        # Crisp drop shadow so colored/large text pops clearly
+        shadow = QColor(0, 0, 0, int(195 * fade))
         painter.setPen(shadow)
-        off = max(1.5, scaled_pt * 0.04)
+        off = max(1.5, scaled_pt * 0.045)
         painter.drawText(text_rect.translated(off, off), flags, text)
 
         txt_col = QColor(color)

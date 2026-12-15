@@ -149,4 +149,18 @@ def test_parses_skydive_screen_text_sizes_freehand_and_misnested_annotations_in_
     assert turn2.annotations[0].font_size == 120
     assert turn2.annotations[1].kind == AnnotationKind.LINE
 
+    # 3. Mis-nested `{"kind": "text", ...}` without `"type"`, `clear_screen` alias, and `"content"` text key
+    raw_extra = """{
+      "annotations": [{"kind": "text", "content": "Hello from content"}],
+      "actions": [
+        {"kind": "text", "text": "Promoted via kind"},
+        {"type": "clear_screen"}
+      ],
+      "status": "done"
+    }"""
+    turn3 = parse_agent_turn(raw_extra)
+    assert [a.text for a in turn3.annotations] == ["Hello from content", "Promoted via kind"]
+    assert [a.type for a in turn3.actions] == [ActionType.CLEAR_ANNOTATIONS]
+
+
 

@@ -244,8 +244,8 @@ def resolve_safe_click_target(
         row_h = rb - rt
         if row_w < 220 or row_h < 16 or row_h > 220:
             return default_res
-        left_gutter = min(56, max(28, int(row_w * 0.13)))
-        right_gutter = min(76, max(32, int(row_w * 0.14)))
+        left_gutter = min(140, int(row_w * 0.24), max(32, int(max(row_h * 1.15, row_w * 0.11))))
+        right_gutter = min(160, int(row_w * 0.26), max(36, int(max(row_h * 1.25, row_w * 0.13))))
         in_left_gutter = (px - rl) < left_gutter
         in_right_gutter = (rr - px) < right_gutter
         if not (in_left_gutter or in_right_gutter):
@@ -253,7 +253,7 @@ def resolve_safe_click_target(
         if _DESC_CHECKBOX_INTENT_RE.search(target_description or "") or _GOAL_CHECKBOX_INTENT_RE.search(goal or ""):
             return default_res
         if in_right_gutter and re.search(
-            r"\b(?:delete|trash|archive|flag|star|pin|mark\s+as|snooze|unread|read\s+icon|hover|button|icon)\b",
+            r"\b(?:delete|trash|archive|flag|star|pin|mark\s+(?:as\s+)?(?:un)?read|snooze|read\s+icon|unread\s+icon|hover|button|icon)\b",
             f"{target_description} {goal}",
             re.IGNORECASE,
         ):

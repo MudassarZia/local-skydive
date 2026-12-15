@@ -287,3 +287,116 @@ def test_type_text_hybrid_clipboard_paste_tab_split_scancodes_and_unicode_fallba
     unicode_chars = [chr(scan) for vk, scan, is_up in vk_events if vk == 0 and not is_up]
     assert "".join(unicode_chars) == "Skydive!"
 
+
+def test_type_text_password_bypass_nopaste_recovery_surrogate_pairs_and_ole_clipboard_safety(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_skydive.config import ControlConfig
+
+    staged: list[str] = []
+    batches: list[list[tuple[int, int, bool]]] = []
+
+    def fake_send(inputs):
+        batches.append(
+            [(int(inp.ki.wVk), int(inp.ki.wScan), bool(inp.ki.dwFlags & KEYEVENTF_KEYUP)) for inp in inputs]
+        )
+        return len(inputs)
+
+    monkeypatch.setattr(win32_input, "_send_inputs", fake_send)
+    monkeypatch.setattr(win32_input, "_foreground_process_name", lambda: "chrome.exe")
+    monkeypatch.setattr(
+        win32_input._clipboard_paste_mgr,
+        "stage_text",
+        lambda txt: (staged.append(txt), len(staged))[1],
+    )
+    monkeypatch.setattr(
+        win32_input._clipboard_paste_mgr,
+        "schedule_restore",
+        lambda seq, delay_s=0.50: None,
+    )
+
+    # 1. Password field (is_password=True) MUST bypass clipboard entirely and type via Unicode!
+    ctrl_pw = Win32Controller(
+        ControlConfig(use_clipboard_paste=True, typing_delay_ms=0),
+        focused_input_state_getter=lambda: (50004, True, None),
+    )
+    assert ctrl_pw.type_text("MySecretPass!", press_enter=False) is True
+    assert staged == []
+    typed_pw = "".join(
+        chr(scan) for batch in batches for vk, scan, is_up in batch if vk == 0 and not is_up
+    )
+    assert typed_pw == "MySecretPass!"
+
+    # 2. Paste-blocked Edit control (ValuePattern unchanged before & after Ctrl+V) automatically
+    #    recovers by falling back to Unicode typing!
+    staged.clear()
+    batches.clear()
+    ctrl_np = Win32Controller(
+        ControlConfig(use_clipboard_paste=True, typing_delay_ms=0),
+        focused_input_state_getter=lambda: (50004, False, "existing"),
+    )
+    assert ctrl_np.type_text("NoPaste99!", press_enter=False) is True
+    assert staged == ["NoPaste99!"]
+    typed_np = "".join(
+        chr(scan) for batch in batches for vk, scan, is_up in batch if vk == 0 and not is_up
+    )
+    assert typed_np == "NoPaste99!"
+
+    # 3. Non-BMP surrogate-pair emoji (🚀) sends both UTF-16 code units DOWN together, then UP together!
+    batches.clear()
+    ctrl_emoji = Win32Controller(
+        ControlConfig(use_clipboard_paste=False, typing_delay_ms=10),
+        focused_input_state_getter=lambda: (0, False, None),
+    )
+    assert ctrl_emoji.type_text("🚀", press_enter=False) is True
+    assert len(batches) == 2
+    assert len(batches[0]) == 2 and all(not is_up for _, _, is_up in batches[0])
+    assert len(batches[1]) == 2 and all(is_up for _, _, is_up in batches[1])
+
+    # 4. Terminal processes (Windows Terminal / PowerShell) skip Ctrl+V paste and use Unicode typing
+    staged.clear()
+    batches.clear()
+    monkeypatch.setattr(win32_input, "_foreground_process_name", lambda: "windowsterminal.exe")
+    ctrl_wt = Win32Controller(
+        ControlConfig(use_clipboard_paste=True, typing_delay_ms=0),
+        focused_input_state_getter=lambda: (0, False, None),
+    )
+    assert ctrl_wt.type_text("echo hello", press_enter=False) is True
+    assert staged == []
+    assert "".join(chr(s) for b in batches for vk, s, u in b if vk == 0 and not u) == "echo hello"
+
+    # 5. Live clipboard snapshot skips stale OLE COM pointers (DataObject / Ole Private Data)
+    #    and 0-byte tags while refusing to touch binary PNG/embedded objects!
+    cf_dataobj = int(win32_input.user32.RegisterClipboardFormatW("DataObject"))
+    cf_olepriv = int(win32_input.user32.RegisterClipboardFormatW("Ole Private Data"))
+    cf_png = int(win32_input.user32.RegisterClipboardFormatW("PNG"))
+    orig_snap = None
+    if win32_input._open_clipboard_with_retry():
+        try:
+            orig_snap = win32_input._snapshot_text_safe_clipboard()
+            win32_input.user32.EmptyClipboard()
+            win32_input._set_clipboard_bytes(win32_input.CF_UNICODETEXT, ("SAFE_TEXT\x00").encode("utf-16-le"))
+            win32_input._set_clipboard_bytes(cf_dataobj, b"\x01\x02\x03\x04\x05\x06\x07\x08")
+            win32_input._set_clipboard_bytes(cf_olepriv, b"\xAA" * 32)
+            snap = win32_input._snapshot_text_safe_clipboard()
+            assert snap is not None
+            snap_fmts = {f for f, _ in snap}
+            assert win32_input.CF_UNICODETEXT in snap_fmts
+            assert cf_dataobj not in snap_fmts
+            assert cf_olepriv not in snap_fmts
+            assert win32_input.CF_TEXT not in snap_fmts
+            assert win32_input.CF_OEMTEXT not in snap_fmts
+
+            # Binary PNG format must return None so user images are never clobbered
+            win32_input.user32.EmptyClipboard()
+            win32_input._set_clipboard_bytes(cf_png, b"\x89PNG\r\n\x1a\n")
+            assert win32_input._snapshot_text_safe_clipboard() is None
+        finally:
+            win32_input.user32.EmptyClipboard()
+            if orig_snap:
+                win32_input._write_history_exclusion_flags()
+                for f, raw in orig_snap:
+                    win32_input._set_clipboard_bytes(f, raw)
+            win32_input.user32.CloseClipboard()
+
+

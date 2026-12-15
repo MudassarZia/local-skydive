@@ -307,7 +307,7 @@ class SkydiveOrchestrator:
         self._override_reason: str = ""
         self._resume_pending: bool = False
         self._session_memory: list[str] = []
-        self._active_overlay_notes: list[str] = []
+        self._active_overlay_notes: list[tuple[float | None, str]] = []
         self._agent_typed_hwnds: set[int] = set()
         self._confirm_event = threading.Event()
         self._confirm_approved: bool = False
@@ -658,14 +658,26 @@ class SkydiveOrchestrator:
         if self.callbacks.on_debug_log:
             self.callbacks.on_debug_log(msg)
 
+    def _snapshot_active_overlay_notes_locked(self) -> list[str]:
+        """Prune expired timed annotations and return currently visible overlay descriptions."""
+        now = time.monotonic()
+        self._active_overlay_notes = [
+            (exp, desc) for exp, desc in self._active_overlay_notes if exp is None or exp > now
+        ]
+        return [desc for _, desc in self._active_overlay_notes]
+
     def _emit_speech(self, text: str) -> None:
         clean = text.strip()
         if clean:
+            dur_s = max(5.5, min(14.0, (3800 + len(clean) * 48) / 1000.0))
+            expires_at = time.monotonic() + dur_s
             with self._state_lock:
                 self._active_overlay_notes = [
-                    n for n in self._active_overlay_notes if not n.startswith("screen_text ")
+                    (exp, n)
+                    for exp, n in self._active_overlay_notes
+                    if not n.startswith("screen_text ")
                 ]
-                self._active_overlay_notes.append(f"screen_text {clean[:140]!r}")
+                self._active_overlay_notes.append((expires_at, f"screen_text {clean[:140]!r}"))
                 if len(self._active_overlay_notes) > 12:
                     self._active_overlay_notes = self._active_overlay_notes[-12:]
             if self.callbacks.on_speech:
@@ -706,7 +718,11 @@ class SkydiveOrchestrator:
         same_window = target_window is None or target_window.hwnd in (0, observed_window.hwnd)
         if self._point_element_info_provider is not None:
             try:
-                probed = self._point_element_info_provider(px, py)
+                if self._point_element_info_provider is get_uia_element_at_point:
+                    budget_ms = 45 if self.config.control.speed_mode == "fastest" else 65
+                    probed = get_uia_element_at_point(px, py, timeout_ms=budget_ms)
+                else:
+                    probed = self._point_element_info_provider(px, py)
                 if isinstance(probed, dict):
                     return probed
             except Exception:
@@ -815,6 +831,7 @@ class SkydiveOrchestrator:
         self.screen.reset_zoom()
 
         history: list[str] = list(resume_history) if resume_history else []
+        root_goal = goal
         current_goal = goal
         redirected_from_goal: str | None = None
         consecutive_zooms = 0
@@ -872,7 +889,10 @@ class SkydiveOrchestrator:
                         self._redirect_event.clear()
                     if interjection:
                         if interjection.strip().lower() != current_goal.strip().lower():
-                            redirected_from_goal = current_goal
+                            if current_goal.strip().lower() != root_goal.strip().lower():
+                                redirected_from_goal = f"{root_goal[:140]} -> {current_goal[:140]}"
+                            else:
+                                redirected_from_goal = current_goal
                             history.append(
                                 f"Previous goal ({current_goal!r}) superseded by user redirect: {interjection}"
                             )
@@ -1006,7 +1026,7 @@ class SkydiveOrchestrator:
                 ):
                     break
                 with self._state_lock:
-                    overlay_notes_snapshot = list(self._active_overlay_notes)
+                    overlay_notes_snapshot = self._snapshot_active_overlay_notes_locked()
                 messages = [
                     {
                         "role": "system",
@@ -1088,6 +1108,8 @@ class SkydiveOrchestrator:
                         annotations_emitted = True
                         non_ripple = [a for a in anns if a.kind != AnnotationKind.RIPPLE]
                         if non_ripple:
+                            now_t = time.monotonic()
+                            noted_entries: list[tuple[float | None, str]] = []
                             descs: list[str] = []
                             for a in non_ripple:
                                 parts = [a.kind.value]
@@ -1098,11 +1120,14 @@ class SkydiveOrchestrator:
                                 if a.font_size:
                                     parts.append(f"size={a.font_size}")
                                 parts.append(f"at ({a.x:.0f},{a.y:.0f})")
-                                descs.append(" ".join(parts))
+                                desc = " ".join(parts)
+                                descs.append(desc)
+                                exp = None if a.persistent else (now_t + a.duration_ms / 1000.0)
+                                noted_entries.append((exp, desc))
                             with self._state_lock:
                                 if any(a.replace for a in non_ripple):
                                     self._active_overlay_notes.clear()
-                                self._active_overlay_notes.extend(descs)
+                                self._active_overlay_notes.extend(noted_entries)
                                 if len(self._active_overlay_notes) > 12:
                                     self._active_overlay_notes = self._active_overlay_notes[-12:]
                             history.append("Drew on screen: " + "; ".join(descs))
@@ -1134,17 +1159,19 @@ class SkydiveOrchestrator:
                 )
                 goal_asks_speech = _goal_requests_speech(current_goal)
                 pending_speech = turn.speech.strip()
-                # If the model already drew explicit on-screen TEXT/LABEL matching its reply, avoid duplicating it
-                has_explicit_screen_text = any(
-                    a.kind in {AnnotationKind.TEXT, AnnotationKind.LABEL} and bool(a.text.strip())
+                # If the model already drew explicit on-screen TEXT (or a matching LABEL), avoid drawing duplicate text
+                has_explicit_text_ann = any(
+                    a.kind == AnnotationKind.TEXT and bool(a.text.strip())
                     for a in refined_annotations
                 )
-                if has_explicit_screen_text and pending_speech:
+                if has_explicit_text_ann:
+                    pending_speech = ""
+                elif pending_speech:
                     pending_low = pending_speech.lower()
                     if any(
                         pending_low in a.text.strip().lower() or a.text.strip().lower() in pending_low
                         for a in refined_annotations
-                        if a.kind in {AnnotationKind.TEXT, AnnotationKind.LABEL} and a.text.strip()
+                        if a.kind == AnnotationKind.LABEL and a.text.strip()
                     ):
                         pending_speech = ""
                 if self._mode == InteractionMode.ACT and has_working_actions:
@@ -1511,7 +1538,7 @@ class SkydiveOrchestrator:
                     executed_types_this_step.add(action.type)
                     if action.type == ActionType.TYPE_TEXT:
                         last_step_had_open_or_type = True
-                        if live_win.hwnd > 0:
+                        if live_win.hwnd > 0 and live_win.process_name.strip().lower() != "explorer.exe":
                             self._agent_typed_hwnds.add(live_win.hwnd)
                     sig = _action_signature(action)
                     if sig is not None:

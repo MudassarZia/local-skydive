@@ -198,6 +198,10 @@ def _parse_annotation(raw: object) -> AnnotationSpec | None:
     dur_raw = raw.get("duration_ms", default_dur)
     duration_ms = _parse_int(dur_raw, default_dur, lo=300, hi=120000)
 
+    text_val = raw.get("text")
+    if not text_val:
+        text_val = raw.get("content", raw.get("message", raw.get("label", "")))
+
     return AnnotationSpec(
         kind=kind,
         x=500.0 if x is None else x,
@@ -206,7 +210,7 @@ def _parse_annotation(raw: object) -> AnnotationSpec | None:
         y2=y2,
         points=points,
         radius=radius,
-        text=str(raw.get("text", "") or ""),
+        text=str(text_val or ""),
         color=str(raw["color"]) if raw.get("color") else None,
         font_size=font_size,
         duration_ms=duration_ms,
@@ -235,6 +239,12 @@ def _parse_action(raw: object) -> ActionSpec | None:
         "open": "open_app",
         "run_app": "open_app",
         "zoom": "zoom_region",
+        "clear": "clear_annotations",
+        "clear_overlay": "clear_annotations",
+        "clear_screen": "clear_annotations",
+        "clear_text": "clear_annotations",
+        "remove_annotations": "clear_annotations",
+        "hide_text": "clear_annotations",
         "finish": "done",
         "complete": "done",
         "ask": "ask_user",
@@ -352,7 +362,7 @@ def parse_agent_turn(raw_text: str) -> AgentTurn:
     )
     for item in raw_acts:
         if isinstance(item, dict):
-            t_raw = str(item.get("type", item.get("action", ""))).strip().lower()
+            t_raw = str(item.get("type", item.get("action", item.get("kind", "")))).strip().lower()
             # Gracefully promote mis-nested annotation objects emitted inside `actions`
             if t_raw in {"annotations", "annotate"}:
                 nested = item.get("items", item.get("annotations"))

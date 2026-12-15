@@ -368,7 +368,7 @@ def _attach_enclosing_row_container(uia, elem, info: dict[str, object]) -> dict[
     try:
         walker = uia.ControlViewWalker
         cur = elem
-        for _ in range(6):
+        for _ in range(10):
             parent = walker.GetParentElement(cur)
             if not parent:
                 break
@@ -474,8 +474,11 @@ def get_uia_element_name_at_point(px: int, py: int, timeout_ms: int = 150) -> st
     return str(info.get("name", "") or "").strip()
 
 
-def get_focused_uia_control_type(timeout_ms: int = 45) -> int:
-    """Return the UIA ControlType ID of the currently keyboard-focused control (e.g. 50004=Edit), or 0."""
+def get_focused_uia_input_state(timeout_ms: int = 35) -> tuple[int, bool, str | None]:
+    """Return `(control_type, is_password, value_or_none)` for the focused UIA control.
+
+    Fast (~1-3ms warm) and strictly timeout-bounded so typing/safety checks never stall the loop.
+    """
     try:
         import comtypes
 
@@ -484,12 +487,32 @@ def get_focused_uia_control_type(timeout_ms: int = 45) -> int:
             uia = _create_uia_client(timeout_ms=timeout_ms)
             focused = uia.GetFocusedElement()
             if not focused:
-                return 0
-            return int(focused.CurrentControlType or 0)
+                return 0, False, None
+            ctype = int(focused.CurrentControlType or 0)
+            try:
+                is_password = bool(focused.CurrentIsPassword)
+            except Exception:
+                is_password = False
+            val: str | None = None
+            if not is_password and ctype in {50004, 50003}:  # Edit, ComboBox
+                try:
+                    raw_pat = focused.GetCurrentPattern(10002)  # UIA_ValuePatternId
+                    if raw_pat and _UIA_MODULE is not None:
+                        val_pat = raw_pat.QueryInterface(_UIA_MODULE.IUIAutomationValuePattern)
+                        val = str(val_pat.CurrentValue or "")
+                except Exception:
+                    val = None
+            return ctype, is_password, val
         finally:
             comtypes.CoUninitialize()
     except Exception:
-        return 0
+        return 0, False, None
+
+
+def get_focused_uia_control_type(timeout_ms: int = 45) -> int:
+    """Return the UIA ControlType ID of the currently keyboard-focused control (e.g. 50004=Edit), or 0."""
+    ctype, _, _ = get_focused_uia_input_state(timeout_ms=timeout_ms)
+    return ctype
 
 
 def _try_collect_uia_elements(

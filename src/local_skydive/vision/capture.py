@@ -243,13 +243,13 @@ class ScreenStream:
         while (time.monotonic() - start_t) < max_wait:
             if self._stop_event.is_set() or (cancel_check and cancel_check()):
                 return self.latest_frame()
-            frame = self.latest_frame(max_age_s=0.10)
+            frame = self.latest_frame(max_age_s=0.14)
             if frame.timestamp != last_seen_ts:
                 last_seen_ts = frame.timestamp
                 if frame.timestamp >= start_t + max(0.0, min_wait_s * 0.5) and frame.change_score <= thresh:
                     return frame
-            time.sleep(0.025)
-        return self.latest_frame(max_age_s=0.08)
+            time.sleep(0.02)
+        return self.latest_frame(max_age_s=0.14)
 
     def _run_loop(self) -> None:
         interval = 1.0 / max(1.0, self.config.target_fps)
