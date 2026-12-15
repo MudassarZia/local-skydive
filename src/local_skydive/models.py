@@ -50,6 +50,9 @@ class AnnotationKind(StrEnum):
     BOX = "box"
     ARROW = "arrow"
     LABEL = "label"
+    TEXT = "text"
+    LINE = "line"
+    FREEHAND = "freehand"
     SPOTLIGHT = "spotlight"
     RIPPLE = "ripple"
 
@@ -62,11 +65,15 @@ class AnnotationSpec(BaseModel):
     y: float = Field(default=500.0, ge=0.0, le=1000.0)
     x2: float | None = Field(default=None, ge=0.0, le=1000.0)
     y2: float | None = Field(default=None, ge=0.0, le=1000.0)
+    points: list[tuple[float, float]] = Field(default_factory=list)
     radius: float = Field(default=28.0, ge=4.0, le=400.0)
     text: str = ""
     color: str | None = None
-    duration_ms: int = Field(default=4500, ge=300, le=30000)
+    font_size: int | None = Field(default=None, ge=10, le=220)
+    duration_ms: int = Field(default=4500, ge=300, le=120000)
     precise: bool = False
+    persistent: bool = False
+    replace: bool = False
 
 
 class ActionSpec(BaseModel):

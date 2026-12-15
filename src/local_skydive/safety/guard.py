@@ -51,20 +51,40 @@ TERMINAL_PROCESSES: frozenset[str] = frozenset(
     }
 )
 
-# Processes where sending messages/emails/posts is common (used to heighten send/submit detection)
-COMMUNICATION_PROCESSES: frozenset[str] = frozenset(
+# Instant-messaging processes where pressing Enter (or typing '\n') immediately sends a message
+INSTANT_SEND_PROCESSES: frozenset[str] = frozenset(
     {
         "discord.exe",
         "slack.exe",
         "teams.exe",
         "ms-teams.exe",
-        "outlook.exe",
-        "olk.exe",
-        "thunderbird.exe",
         "telegram.exe",
         "whatsapp.exe",
         "signal.exe",
     }
+)
+
+# Email client processes where Ctrl+Enter (or Send button) sends, while plain Enter opens/searches/adds newline
+EMAIL_CLIENT_PROCESSES: frozenset[str] = frozenset(
+    {
+        "outlook.exe",
+        "olk.exe",
+        "thunderbird.exe",
+    }
+)
+
+# Combined communication processes (exported for compatibility)
+COMMUNICATION_PROCESSES: frozenset[str] = INSTANT_SEND_PROCESSES | EMAIL_CLIENT_PROCESSES
+
+# UIA control types representing text editing fields where plain Delete is local reversible editing
+_TEXT_EDIT_CONTROL_TYPES: frozenset[int] = frozenset({50004, 50030})  # Edit, Document
+
+# Action descriptions clearly referring to local reversible text editing (not deleting files/emails)
+_TEXT_EDIT_DESC_RE = re.compile(
+    r"\b(?:text|selected\s+text|all\s+text|draft|editor|typing|typo|character|characters|"
+    r"word|words|line|lines|paragraph|sentence|input|field|box|notepad|document\s+text|"
+    r"clear\s+(?:input|search|field|text|box|note))\b",
+    re.IGNORECASE,
 )
 
 DESTRUCTIVE_TEXT_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -80,8 +100,91 @@ DESTRUCTIVE_TEXT_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 SEND_CONFIRM_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b(send|publish|post|tweet|reply|submit|broadcast|dm|message)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(send|publish|tweet|submit|broadcast|dm|direct\s+message|send\s+message|"
+        r"post\s+(?:comment|reply|message|update|now|tweet|to)|submit\s+post)\b",
+        re.IGNORECASE,
+    ),
 )
+
+# Tokens that frequently appear in benign metadata (sender addresses, automated headers) and are NOT action verbs
+_EMAIL_ADDRESS_RE = re.compile(r"\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b", re.IGNORECASE)
+_NO_REPLY_TOKEN_RE = re.compile(
+    r"\b(?:no[-_\s]*reply|do[-_\s]*not[-_\s]*reply|noreply|donotreply)\b",
+    re.IGNORECASE,
+)
+
+# UIA control types representing content rows, tabs, text spans, or groups (NOT action buttons)
+_CONTENT_ROW_CONTROL_TYPES: frozenset[int] = frozenset(
+    {50007, 50019, 50020, 50024, 50026, 50029, 50030}  # ListItem, TabItem, Text, TreeItem, Group, DataItem, Document
+)
+
+# Descriptions clearly referring to opening/viewing a read-only content item or folder rather than an action button
+_PASSIVE_CONTENT_DESC_RE = re.compile(
+    r"(?:"
+    r"^(?:(?:open|read|view|click(?:\s+on)?|expand|select|switch\s+to|go\s+to|check|look\s+at)\s+)?"
+    r"(?:the\s+|first\s+|second\s+|third\s+|next\s+|previous\s+|an?\s+)?"
+    r"(?:unread\s+|pinned\s+|recent\s+|new\s+|latest\s+|top\s+)?"
+    r"(?:email|e-mail|mail|message|conversation|thread|notification|file|document|tab|article|row|entry|folder|inbox|video|link|post|page)"
+    r"(?:\s+(?:from|about|by|with|titled|named|subject|regarding|in|on)\b|\s*:|$)"
+    r"|"
+    r"\b(?:email|e-mail|mail\s+item|mail\s+row|conversation|thread|notification|inbox|folder|article|tab|blog\s+post|reddit\s+post|news\s+post|search\s+result)\s*$"
+    r")",
+    re.IGNORECASE,
+)
+_EXPLICIT_ACTION_CONTROL_RE = re.compile(
+    r"(?:"
+    r"\b(?:button|btn|icon|menu\s*item|option|checkbox|check\s*box|toggle|trash|recycle\s*bin)\b"
+    r"|"
+    r"^(?:(?:click(?:\s+on)?|press|tap|hit)\s+)?(?:the\s+)?"
+    r"(?:send\s+(?:email|mail|message|now|payment|form)|"
+    r"delete\s+(?:email|file|item|forever|account|message)|"
+    r"place\s+order|buy\s+now|checkout|pay\s+now|permanently\s+delete)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_target_text(text: str) -> str:
+    """Remove email addresses and negated no-reply tokens before matching action verbs."""
+    cleaned = _EMAIL_ADDRESS_RE.sub(" ", text or "")
+    cleaned = _NO_REPLY_TOKEN_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split())
+
+
+def _is_passive_content_description(desc: str) -> bool:
+    """Return True if a click description describes opening a content row/folder rather than pressing an action button."""
+    clean = (desc or "").strip()
+    if not clean:
+        return False
+    if _EXPLICIT_ACTION_CONTROL_RE.search(clean):
+        return False
+    return bool(_PASSIVE_CONTENT_DESC_RE.search(clean))
+
+
+def _is_passive_content_element(element_name: str, control_type: int) -> bool:
+    """Return True if a UIA content element (ListItem/TabItem/Text/Group/etc.) is content, not an action button."""
+    if control_type not in _CONTENT_ROW_CONTROL_TYPES:
+        return False
+    words = re.findall(r"[a-z0-9]+", (element_name or "").lower())
+    # Long multi-word content names (e.g. email subjects, article headings, browser tabs) are read-only previews;
+    # short 1-3 word names like "Delete", "Send", "Trash" on a ListItem/TreeItem still get checked for action verbs.
+    if len(words) > 3:
+        return True
+    # Static Text/Document/Group nodes without explicit destructive/send button phrases are passive content
+    if control_type in {50020, 50026, 50030} and len(words) >= 2:
+        return not bool(_EXPLICIT_ACTION_CONTROL_RE.search(element_name or ""))
+    return False
+
+
+def _is_text_edit_description(desc: str) -> bool:
+    """Return True if a hotkey/action description refers to reversible local text editing."""
+    clean = (desc or "").strip()
+    if not clean:
+        return False
+    if re.search(r"\b(?:file|folder|email|message|account|permanently|forever|item|row)\b", clean, re.IGNORECASE):
+        return False
+    return bool(_TEXT_EDIT_DESC_RE.search(clean))
 
 DELETE_CONFIRM_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
@@ -257,6 +360,9 @@ class SafetyGuard:
         target_window: WindowContext | None = None,
         extra_windows: Sequence[WindowContext] | None = None,
         resolved_app: InstalledApp | None = None,
+        target_control_type: int = 0,
+        focused_control_type: int = 0,
+        agent_typed_in_window: bool = False,
     ) -> SafetyDecision:
         """Inspect a planned action against hard blocks and confirmation triggers.
 
@@ -328,7 +434,14 @@ class SafetyGuard:
 
         confirm_decision: SafetyDecision | None = None
         for win in windows_to_check:
-            dec = self._evaluate_single_window(action, win, target_element_name)
+            dec = self._evaluate_single_window(
+                action,
+                win,
+                target_element_name,
+                target_control_type=target_control_type,
+                focused_control_type=focused_control_type,
+                agent_typed_in_window=agent_typed_in_window,
+            )
             if dec.verdict == SafetyVerdict.BLOCK:
                 return dec
             if dec.verdict == SafetyVerdict.CONFIRM and confirm_decision is None:
@@ -438,6 +551,10 @@ class SafetyGuard:
         action: ActionSpec,
         window: WindowContext,
         target_element_name: str = "",
+        *,
+        target_control_type: int = 0,
+        focused_control_type: int = 0,
+        agent_typed_in_window: bool = False,
     ) -> SafetyDecision:
         proc = window.process_name.strip().lower()
         title = window.title.strip()
@@ -476,13 +593,28 @@ class SafetyGuard:
                         reason=f"Blocked destructive command text matching {pat.pattern!r}.",
                     )
 
-        # 5. Interactive confirmation gates for high-stakes operations
+        # 5. Interactive confirmation gates for genuinely high-stakes / external / irreversible operations
         if self.config.confirm_high_stakes:
-            # Explicit Shift+Delete or Delete hotkey
             keys_lower = {k.strip().lower().replace("-", "_").replace(" ", "_") for k in action.keys}
+            canonical_keys = canonicalize_hotkey(action.keys) if action.keys else frozenset()
+
+            # Delete hotkey: Shift+Delete (permanent bypass-Recycle-Bin) always confirms.
+            # Plain Delete inside an active text editor (Edit/Document control, a window where the
+            # agent just typed, or an explicit text-editing target_description) is reversible local
+            # text editing and must NOT nag the user!
+            is_text_edit_delete = (
+                action.type == ActionType.HOTKEY
+                and bool(keys_lower & {"delete", "del", "forward_delete"})
+                and "shift" not in canonical_keys
+                and (
+                    focused_control_type in _TEXT_EDIT_CONTROL_TYPES
+                    or agent_typed_in_window
+                    or _is_text_edit_description(action.target_description)
+                )
+            )
             if action.type == ActionType.HOTKEY and bool(
                 keys_lower & {"delete", "del", "forward_delete"}
-            ):
+            ) and not is_text_edit_delete:
                 return SafetyDecision(
                     verdict=SafetyVerdict.CONFIRM,
                     rule_id="confirm_delete_hotkey",
@@ -490,15 +622,13 @@ class SafetyGuard:
                     requires_summary=f"Press {'+'.join(action.keys)} in {title or proc or 'active app'}?",
                 )
 
-            # Pressing Enter (or typing an embedded newline) to send inside a chat/messaging/email app
-            if (
-                proc in COMMUNICATION_PROCESSES
-                and (
-                    (action.type == ActionType.TYPE_TEXT and (action.press_enter or "\n" in action.text))
-                    or (
-                        action.type == ActionType.HOTKEY
-                        and bool(keys_lower & {"enter", "return", "ret", "cr"})
-                    )
+            # Pressing Enter (or typing an embedded newline) in an instant-messaging app sends immediately;
+            # in email clients (Outlook/Thunderbird), Ctrl+Enter sends while plain Enter/newline is drafting/reading!
+            if proc in INSTANT_SEND_PROCESSES and (
+                (action.type == ActionType.TYPE_TEXT and (action.press_enter or "\n" in action.text))
+                or (
+                    action.type == ActionType.HOTKEY
+                    and bool(keys_lower & {"enter", "return", "ret", "cr"})
                 )
             ):
                 return SafetyDecision(
@@ -508,8 +638,32 @@ class SafetyGuard:
                     requires_summary=f"Send message in {title or window.process_name}?",
                 )
 
-            # High risk hint from model itself
-            if action.risk_hint == "high":
+            if (
+                proc in EMAIL_CLIENT_PROCESSES
+                and action.type == ActionType.HOTKEY
+                and "ctrl" in canonical_keys
+                and bool(keys_lower & {"enter", "return", "ret", "cr"})
+            ):
+                return SafetyDecision(
+                    verdict=SafetyVerdict.CONFIRM,
+                    rule_id="confirm_comm_send",
+                    reason=f"Sending an email via Ctrl+Enter in {window.process_name}.",
+                    requires_summary=f"Send email in {title or window.process_name}?",
+                )
+
+            # Pattern checks on target description / UIA element / text
+            is_simple_click = action.type in {ActionType.CLICK, ActionType.DOUBLE_CLICK}
+            is_passive_read_click = is_simple_click and (
+                _is_passive_content_description(action.target_description)
+                or (
+                    bool(target_element_name)
+                    and _is_passive_content_element(target_element_name, target_control_type)
+                    and not _EXPLICIT_ACTION_CONTROL_RE.search(action.target_description or "")
+                )
+            )
+
+            # High risk hint from model itself (ignore spurious high-risk on clearly read-only opens or local text edits)
+            if action.risk_hint == "high" and not is_text_edit_delete and not is_passive_read_click:
                 return SafetyDecision(
                     verdict=SafetyVerdict.CONFIRM,
                     rule_id="confirm_model_high_risk",
@@ -517,14 +671,25 @@ class SafetyGuard:
                     requires_summary=action.target_description or f"Execute {action.type.value}?",
                 )
 
-            # Pattern checks on target description / UIA element / text
-            desc_only = " ".join(p for p in (action.target_description, target_element_name) if p)
             if action.type in {
                 ActionType.CLICK,
                 ActionType.DOUBLE_CLICK,
                 ActionType.HOTKEY,
                 ActionType.DRAG,
-            }:
+            } and not is_text_edit_delete:
+                parts_to_scan: list[str] = []
+                # Do not false-trigger on words inside an email/file/article subject being opened/viewed
+                if action.target_description and not (
+                    is_simple_click and _is_passive_content_description(action.target_description)
+                ):
+                    parts_to_scan.append(_sanitize_target_text(action.target_description))
+                # Content elements (email subjects, article headings, tabs) are read-only previews, not buttons
+                if target_element_name and not (
+                    is_simple_click and _is_passive_content_element(target_element_name, target_control_type)
+                ):
+                    parts_to_scan.append(_sanitize_target_text(target_element_name))
+                desc_only = " ".join(p for p in parts_to_scan if p)
+                raw_summary = " ".join(p for p in (action.target_description, target_element_name) if p)
                 for rule_id, label, patterns in (
                     ("confirm_delete_target", "Delete / remove item", DELETE_CONFIRM_PATTERNS),
                     ("confirm_financial_target", "Financial / checkout action", FINANCIAL_CONFIRM_PATTERNS),
@@ -532,12 +697,12 @@ class SafetyGuard:
                     ("confirm_security_target", "Security / account permission action", SECURITY_CONFIRM_PATTERNS),
                 ):
                     for pat in patterns:
-                        if pat.search(desc_only):
+                        if desc_only and pat.search(desc_only):
                             return SafetyDecision(
                                 verdict=SafetyVerdict.CONFIRM,
                                 rule_id=rule_id,
-                                reason=f"{label} detected ({desc_only[:80]}).",
-                                requires_summary=f"{label}: {desc_only[:100]}?",
+                                reason=f"{label} detected ({raw_summary[:80]}).",
+                                requires_summary=f"{label}: {raw_summary[:100]}?",
                             )
 
             # Password manager window confirmation

@@ -1141,4 +1141,116 @@ def test_batched_open_app_reobserves_before_typing_focus_switch_resolved_confirm
     assert spoken_guide == ["The Pro Plan is $19/month."]
 
 
+def test_stop_commands_continuous_motion_autocompletion_uipi_self_delete_and_overlay_memory() -> None:
+    from local_skydive.agent.orchestrator import MAX_CONTINUOUS_MOTION_STEPS, is_stop_command
+
+    # 1. Pure stop commands stop immediately; follow-up redirections are NOT treated as pure stops
+    for phrase in ("stop", "Stop it", "okay stop moving the cursor in circles", "that's enough", "cancel please"):
+        assert is_stop_command(phrase) is True, f"Expected stop for {phrase!r}"
+    for redirect in ("stop and open chrome", "open notepad", "make it red", ""):
+        assert is_stop_command(redirect) is False, f"Did not expect stop for {redirect!r}"
+
+    # 2. Endless move-only loop (e.g. cursor circles with status='continue') auto-completes cleanly!
+    cfg = AppConfig()
+    cfg.control.action_gap_ms = 0
+    screen = _FakeScreen()
+    ctrl = _FakeController()
+    vlm_circle = _SequenceVLM(
+        [
+            '{"actions":[{"type":"move","x":500,"y":400}],"status":"continue"}'
+            for _ in range(MAX_CONTINUOUS_MOTION_STEPS + 5)
+        ]
+    )
+    orch = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_circle,  # type: ignore[arg-type]
+        controller=ctrl,  # type: ignore[arg-type]
+        window_provider=lambda **_: WindowContext(hwnd=10, pid=50, process_name="chrome.exe", title="Chrome"),
+    )
+    orch.run_task("Move the cursor in circles")
+    assert len(ctrl.events) == MAX_CONTINUOUS_MOTION_STEPS
+    assert orch.state == SessionState.IDLE
+
+    # 3. Elevated window under non-elevated Local Skydive stops proactively via UIPI with ZERO click ripple!
+    drawn_uipi = []
+    spoken_uipi = []
+    ctrl_uipi = _FakeController()
+    vlm_uipi = _SequenceVLM(['{"actions":[{"type":"click","x":500,"y":500,"target_description":"End task"}],"status":"continue"}'])
+    orch_uipi = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_uipi,  # type: ignore[arg-type]
+        controller=ctrl_uipi,  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(
+            on_annotations=lambda a, _m: drawn_uipi.extend(a),
+            on_speech=spoken_uipi.append,
+        ),
+        window_provider=lambda **_: WindowContext(hwnd=99, pid=888, process_name="Taskmgr.exe", title="Task Manager", is_elevated=True),
+        process_elevated_provider=lambda: False,
+    )
+    orch_uipi.run_task("Click End task")
+    assert ctrl_uipi.events == []
+    assert drawn_uipi == []
+    assert any("Administrator" in s for s in spoken_uipi)
+
+    # 4. Agent deleting text it JUST typed in the same window needs ZERO confirmation!
+    confirm_calls = []
+    ctrl_edit = _FakeController()
+    vlm_edit = _SequenceVLM(
+        [
+            '{"actions":[{"type":"type_text","text":"draft text"}],"status":"continue"}',
+            '{"actions":[{"type":"hotkey","keys":["ctrl","a"]},{"type":"hotkey","keys":["delete"]},{"type":"type_text","text":"better text"}],"status":"done"}',
+        ]
+    )
+    orch_edit = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_edit,  # type: ignore[arg-type]
+        controller=ctrl_edit,  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(on_confirmation_request=confirm_calls.append),
+        window_provider=lambda **_: WindowContext(hwnd=42, pid=60, process_name="Notepad.exe", title="*Notes - Notepad"),
+    )
+    orch_edit.run_task("Write draft then replace it")
+    assert confirm_calls == []
+    assert ("hotkey", ["delete"]) in ctrl_edit.events
+    assert ("type_text", "better text", False) in ctrl_edit.events
+
+    # 5. On-screen TEXT annotations persist in overlay memory across follow-up turns,
+    #    suppress duplicate speech, and clear cleanly on clear_annotations!
+    drawn_notes = []
+    spoken_notes = []
+    vlm_notes = _SequenceVLM(
+        [
+            '{"annotations":[{"kind":"text","x":500,"y":400,"text":"Yes, I can hear you!","color":"white","font_size":48,"persistent":true}],"speech":"Yes, I can hear you!","actions":[],"status":"done"}',
+            '{"annotations":[{"kind":"text","x":500,"y":400,"text":"Yes, I can hear you!","color":"red","font_size":120,"persistent":true,"replace":true}],"actions":[],"status":"done"}',
+            '{"actions":[{"type":"clear_annotations"}],"status":"done"}',
+            '{"actions":[],"status":"done"}',
+        ]
+    )
+    orch_notes = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_notes,  # type: ignore[arg-type]
+        controller=_FakeController(),  # type: ignore[arg-type]
+        callbacks=OrchestratorCallbacks(
+            on_annotations=lambda a, _m: drawn_notes.extend(a),
+            on_speech=spoken_notes.append,
+        ),
+        window_provider=lambda **_: WindowContext(hwnd=10, pid=50, process_name="chrome.exe", title="Chrome"),
+    )
+    orch_notes.run_task("Hey Skydive, can you hear me?")
+    # Speech duplicated the TEXT annotation -> suppressed so text isn't drawn twice!
+    assert spoken_notes == []
+    orch_notes.run_task("Write that in red and make it way bigger")
+    turn2_prompt = str(vlm_notes.received_messages[1][1]["content"][0]["text"])
+    assert "Currently visible on your screen overlay" in turn2_prompt
+    assert "Yes, I can hear you!" in turn2_prompt
+    orch_notes.run_task("Get rid of that")
+    orch_notes.run_task("Check screen")
+    turn4_prompt = str(vlm_notes.received_messages[3][1]["content"][0]["text"])
+    assert "Currently visible on your screen overlay" not in turn4_prompt
+
+
+
 

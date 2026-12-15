@@ -8,16 +8,18 @@ import time
 from collections import deque
 from collections.abc import Sequence
 from ctypes import wintypes
+from functools import lru_cache
 
 from local_skydive.models import WindowContext
 
 user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
-advapi32 = ctypes.windll.advapi32
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TOKEN_QUERY = 0x0008
 TOKEN_ELEVATION_CLASS = 20
+ERROR_ACCESS_DENIED = 5
 GA_ROOT = 2
 SW_RESTORE = 9
 
@@ -82,8 +84,34 @@ user32.BringWindowToTop.argtypes = [wintypes.HWND]
 user32.BringWindowToTop.restype = wintypes.BOOL
 user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
 user32.AttachThreadInput.restype = wintypes.BOOL
+kernel32.GetCurrentProcess.argtypes = []
+kernel32.GetCurrentProcess.restype = wintypes.HANDLE
 kernel32.GetCurrentThreadId.argtypes = []
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+
+@lru_cache(maxsize=1)
+def is_current_process_elevated() -> bool:
+    """Return True if Local Skydive itself holds an elevated (Administrator) Windows token."""
+    tok = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(
+        kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(tok)
+    ):
+        return False
+    try:
+        elev = TOKEN_ELEVATION()
+        ret_len = wintypes.DWORD()
+        if advapi32.GetTokenInformation(
+            tok,
+            TOKEN_ELEVATION_CLASS,
+            ctypes.byref(elev),
+            ctypes.sizeof(elev),
+            ctypes.byref(ret_len),
+        ):
+            return bool(elev.TokenIsElevated)
+        return False
+    finally:
+        kernel32.CloseHandle(tok)
 
 
 def _get_process_info(pid: int) -> tuple[str, bool]:
@@ -92,8 +120,9 @@ def _get_process_info(pid: int) -> tuple[str, bool]:
         return "", False
     proc_handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not proc_handle:
-        # Access denied on OpenProcess for a foreground window strongly implies elevated/protected process
-        return "", True
+        err = ctypes.get_last_error()
+        # Access denied on OpenProcess for a live window implies an elevated/protected process
+        return "", (err == ERROR_ACCESS_DENIED)
     try:
         buf = ctypes.create_unicode_buffer(1024)
         size = wintypes.DWORD(len(buf))
@@ -117,6 +146,10 @@ def _get_process_info(pid: int) -> tuple[str, bool]:
                     elevated = bool(elev.TokenIsElevated)
             finally:
                 kernel32.CloseHandle(tok)
+        elif ctypes.get_last_error() == ERROR_ACCESS_DENIED:
+            # For same-user High-IL processes (e.g. Task Manager), OpenProcess(LIMITED) succeeds
+            # while OpenProcessToken(TOKEN_QUERY) returns ERROR_ACCESS_DENIED under UIPI.
+            elevated = True
         return name, elevated
     finally:
         kernel32.CloseHandle(proc_handle)
@@ -230,6 +263,25 @@ def restore_foreground_window(hwnd: int, timeout_s: float = 0.25) -> bool:
 
 
 _UIA_CONTAINER_TYPES = frozenset({50030, 50032, 50033})  # Document, Window, Pane
+_UIA_TOP_CONTAINER_TYPES = frozenset({50030, 50032})  # Document, Window
+UIA_ROW_CONTAINER_TYPES = frozenset({50007, 50024, 50029})  # ListItem, TreeItem, DataItem
+UIA_CONTROL_TYPE_NAMES: dict[int, str] = {
+    50000: "Button",
+    50002: "CheckBox",
+    50003: "ComboBox",
+    50004: "Edit",
+    50005: "Hyperlink",
+    50006: "Image",
+    50007: "ListItem",
+    50011: "MenuItem",
+    50013: "RadioButton",
+    50019: "TabItem",
+    50020: "Text",
+    50024: "TreeItem",
+    50029: "DataItem",
+    50031: "SplitButton",
+    50035: "HeaderItem",
+}
 _UIA_INTERACTIVE_TYPES = frozenset(
     {
         50000,  # Button
@@ -241,6 +293,8 @@ _UIA_INTERACTIVE_TYPES = frozenset(
         50011,  # MenuItem
         50013,  # RadioButton
         50019,  # TabItem
+        50024,  # TreeItem
+        50029,  # DataItem
     }
 )
 _UIA_TEXT_TYPES = frozenset(
@@ -302,13 +356,49 @@ def _extract_uia_node(node) -> dict[str, object] | None:
     }
 
 
+def _attach_enclosing_row_container(uia, elem, info: dict[str, object]) -> dict[str, object]:
+    """If `info` is a nested sub-control inside a wider ListItem/TreeItem/DataItem, attach `container`."""
+    ctype = int(info.get("type", 0) or 0)
+    if ctype in UIA_ROW_CONTAINER_TYPES:
+        return info
+    rect = info.get("rect")
+    if not (isinstance(rect, tuple) and len(rect) == 4):
+        return info
+    leaf_w = int(rect[2]) - int(rect[0])
+    try:
+        walker = uia.ControlViewWalker
+        cur = elem
+        for _ in range(6):
+            parent = walker.GetParentElement(cur)
+            if not parent:
+                break
+            pinfo = _extract_uia_node(parent)
+            if pinfo is not None:
+                ptype = int(pinfo.get("type", 0) or 0)
+                if ptype in _UIA_TOP_CONTAINER_TYPES:
+                    break
+                if ptype in UIA_ROW_CONTAINER_TYPES:
+                    prect = pinfo.get("rect")
+                    if isinstance(prect, tuple) and len(prect) == 4:
+                        pw = int(prect[2]) - int(prect[0])
+                        if pw > leaf_w:
+                            enriched = dict(info)
+                            enriched["container"] = pinfo
+                            return enriched
+                    break
+            cur = parent
+    except Exception:
+        pass
+    return info
+
+
 def _probe_uia_point_with_client(uia, px: int, py: int) -> dict[str, object] | None:
     elem = uia.ElementFromPoint(wintypes.POINT(int(px), int(py)))
     if not elem:
         return None
     leaf = _extract_uia_node(elem)
     if leaf is not None and leaf["name"]:
-        return leaf
+        return _attach_enclosing_row_container(uia, elem, leaf)
 
     # Walk up to 2 non-container ancestors (e.g. icon/span inside a Button/MenuItem)
     walker = uia.ControlViewWalker
@@ -324,11 +414,13 @@ def _probe_uia_point_with_client(uia, px: int, py: int) -> dict[str, object] | N
         if int(pinfo["type"]) in _UIA_CONTAINER_TYPES:
             break
         if pinfo["name"]:
-            return pinfo
+            return _attach_enclosing_row_container(uia, parent, pinfo)
         if leaf is None:
             leaf = pinfo
         cur = parent
-    return leaf
+    if leaf is not None:
+        return _attach_enclosing_row_container(uia, elem, leaf)
+    return None
 
 
 def get_uia_element_at_point(px: int, py: int, timeout_ms: int = 150) -> dict[str, object] | None:
@@ -380,6 +472,24 @@ def get_uia_element_name_at_point(px: int, py: int, timeout_ms: int = 150) -> st
     if not info:
         return ""
     return str(info.get("name", "") or "").strip()
+
+
+def get_focused_uia_control_type(timeout_ms: int = 45) -> int:
+    """Return the UIA ControlType ID of the currently keyboard-focused control (e.g. 50004=Edit), or 0."""
+    try:
+        import comtypes
+
+        comtypes.CoInitialize()
+        try:
+            uia = _create_uia_client(timeout_ms=timeout_ms)
+            focused = uia.GetFocusedElement()
+            if not focused:
+                return 0
+            return int(focused.CurrentControlType or 0)
+        finally:
+            comtypes.CoUninitialize()
+    except Exception:
+        return 0
 
 
 def _try_collect_uia_elements(

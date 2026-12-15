@@ -153,6 +153,7 @@ def test_vlm_client_cancels_immediately_during_blocking_prefill() -> None:
 def test_user_preferences_persistence_and_custom_instructions(tmp_path: Path) -> None:
     settings_file = tmp_path / "settings.json"
     cfg1 = AppConfig(active_profile="qwen3.5-9b-fast", custom_instructions="Always prefer Chrome.")
+    cfg1.control.speed_mode = "fastest"
     cfg1.control.pointer_speed = 2.2
     cfg1.safety.block_terminals = False
     cfg1.voice.tts_enabled = False
@@ -161,10 +162,15 @@ def test_user_preferences_persistence_and_custom_instructions(tmp_path: Path) ->
     cfg2 = AppConfig()
     assert load_user_preferences(cfg2, settings_file) is True
     assert cfg2.active_profile == "qwen3.5-9b-fast"
+    assert cfg2.control.speed_mode == "fastest"
     assert cfg2.control.pointer_speed == 2.2
     assert cfg2.safety.block_terminals is False
     assert cfg2.voice.tts_enabled is False
     assert cfg2.custom_instructions == "Always prefer Chrome."
+
+    # Verify VLMClient enables prompt prefix caching on llama-server for fast TTFT
+    payload = VLMClient(cfg2).build_payload([{"role": "user", "content": "hi"}])
+    assert payload.get("cache_prompt") is True
 
     prompt = build_system_prompt(InteractionMode.ACT, custom_instructions=cfg2.custom_instructions)
     assert "Always prefer Chrome." in prompt

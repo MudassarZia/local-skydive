@@ -264,3 +264,68 @@ def test_open_app_evaluates_resolved_app_and_unicode_and_run_security_bypasses()
         assert dec.rule_id == expected_rule
 
 
+def test_readonly_emails_and_local_text_delete_never_require_confirmation() -> None:
+    guard = SafetyGuard(SafetyConfig(), own_pid=4242)
+    notepad = WindowContext(hwnd=10, pid=200, process_name="Notepad.exe", title="*Notes - Notepad")
+    chrome = WindowContext(hwnd=20, pid=300, process_name="chrome.exe", title="Inbox - Gmail - Google Chrome")
+    outlook = WindowContext(hwnd=30, pid=400, process_name="olk.exe", title="Mail - Outlook")
+    explorer = WindowContext(hwnd=40, pid=500, process_name="explorer.exe", title="Downloads")
+
+    # 1. Plain Delete inside an Edit (50004) or Document (50030) control, OR window where agent typed,
+    #    OR explicit text-editing description -> ALLOW without nagging!
+    del_key = ActionSpec(type=ActionType.HOTKEY, keys=["delete"])
+    assert guard.evaluate(del_key, notepad, focused_control_type=50030).verdict == SafetyVerdict.ALLOW
+    assert guard.evaluate(del_key, chrome, focused_control_type=50004).verdict == SafetyVerdict.ALLOW
+    assert guard.evaluate(del_key, notepad, agent_typed_in_window=True).verdict == SafetyVerdict.ALLOW
+    del_text_desc = ActionSpec(type=ActionType.HOTKEY, keys=["delete"], target_description="Delete selected text")
+    assert guard.evaluate(del_text_desc, notepad).verdict == SafetyVerdict.ALLOW
+
+    # Shift+Delete STILL requires confirmation even inside Notepad / Edit!
+    shift_del = ActionSpec(type=ActionType.HOTKEY, keys=["shift", "delete"])
+    assert guard.evaluate(shift_del, notepad, focused_control_type=50030, agent_typed_in_window=True).verdict == SafetyVerdict.CONFIRM
+
+    # Plain Delete in File Explorer on a ListItem (50007) STILL requires confirmation!
+    assert guard.evaluate(del_key, explorer, focused_control_type=50007).verdict == SafetyVerdict.CONFIRM
+
+    # 2. Opening/reading emails & content items with scary subjects ("Password reset", "Security alert",
+    #    "Order confirmation", "Delete old branches") MUST NEVER ask for permission!
+    readonly_clicks = [
+        (
+            ActionSpec(type=ActionType.CLICK, x=500, y=300, target_description="Password reset email", risk_hint="high"),
+            "GitHub - Password reset request for your account",
+            50007,
+        ),
+        (
+            ActionSpec(type=ActionType.CLICK, x=500, y=350, target_description="Open email about order checkout"),
+            "Amazon - Confirm order #12345 receipt",
+            50020,
+        ),
+        (
+            ActionSpec(type=ActionType.CLICK, x=500, y=400, target_description="Security alert notification"),
+            "Sign in from new Chrome device",
+            50026,
+        ),
+        (
+            ActionSpec(type=ActionType.CLICK, x=500, y=450, target_description="Unread blog post"),
+            "How to Delete Unused Branches in Git",
+            50007,
+        ),
+        (
+            ActionSpec(type=ActionType.CLICK, x=500, y=500, target_description="Reply"),
+            "Reply",
+            50000,
+        ),
+    ]
+    for act, elem_name, ctype in readonly_clicks:
+        dec = guard.evaluate(act, chrome, target_element_name=elem_name, target_control_type=ctype)
+        assert dec.verdict == SafetyVerdict.ALLOW, f"Read-only click wrongly gated: {act} / {elem_name} -> {dec}"
+
+    # 3. Email clients (Outlook/olk/Thunderbird): drafting newlines & pressing Enter to open/search are ALLOW,
+    #    while Ctrl+Enter (send) and clicking "Send" button STILL require CONFIRM!
+    assert guard.evaluate(ActionSpec(type=ActionType.TYPE_TEXT, text="Hey Andrew,\n\nCheck out Skydive!"), outlook).verdict == SafetyVerdict.ALLOW
+    assert guard.evaluate(ActionSpec(type=ActionType.HOTKEY, keys=["enter"]), outlook).verdict == SafetyVerdict.ALLOW
+    assert guard.evaluate(ActionSpec(type=ActionType.HOTKEY, keys=["ctrl", "enter"]), outlook).verdict == SafetyVerdict.CONFIRM
+    assert guard.evaluate(ActionSpec(type=ActionType.CLICK, x=200, y=200, target_description="Send button"), outlook, target_element_name="Send", target_control_type=50000).verdict == SafetyVerdict.CONFIRM
+
+
+

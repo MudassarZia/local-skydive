@@ -57,6 +57,7 @@ class VLMClient:
         }
         if prof.backend == "llama-server":
             payload["top_k"] = prof.top_k
+            payload["cache_prompt"] = True
             chat_kwargs: dict[str, object] = {"enable_thinking": prof.enable_thinking}
             if prof.reasoning_effort is not None:
                 chat_kwargs["reasoning_effort"] = prof.reasoning_effort

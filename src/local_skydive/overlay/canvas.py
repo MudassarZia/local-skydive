@@ -8,7 +8,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QFontMetricsF,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPolygonF,
+)
 from PySide6.QtWidgets import QWidget
 
 from local_skydive.config import ThemeConfig
@@ -30,12 +39,16 @@ class _ActiveAnnotation:
     y: float
     x2: float | None
     y2: float | None
+    points: list[tuple[float, float]]
     radius: float
     text: str
     color: QColor
+    font_size: int | None
     created_at: float
     duration_s: float
     precise: bool = False
+    persistent: bool = False
+    is_screen_message: bool = False
 
 
 class SkydiveOverlayCanvas(QWidget):
@@ -136,8 +149,72 @@ class SkydiveOverlayCanvas(QWidget):
             return chosen.logical.width / max(1, chosen.physical.width)
         return self._logical_desktop.width / max(1, self._desktop.width)
 
+    def show_screen_text(
+        self,
+        text: str,
+        *,
+        color: str | None = None,
+        font_size: int | None = None,
+        duration_ms: int | None = None,
+    ) -> None:
+        """Display basic Skydive-style text directly on screen (replaces spoken TTS)."""
+        clean = (text or "").strip()
+        if not clean:
+            return
+        now = time.monotonic()
+        # Replace any previous ephemeral screen-text reply so messages stay clean and uncluttered
+        self._annotations = [a for a in self._annotations if not a.is_screen_message]
+
+        # Anchor cleanly in the upper-center of the primary screen (away from the bottom HUD pill)
+        primary = self._primary_logical_bounds()
+        cx = (primary.left - self._logical_desktop.left) + primary.width * 0.5
+        cy = (primary.top - self._logical_desktop.top) + max(96.0, primary.height * 0.14)
+
+        qcolor = QColor(color) if color else QColor("#FFFFFF")
+        if not qcolor.isValid():
+            qcolor = QColor("#FFFFFF")
+
+        if duration_ms is None:
+            # Reading-time proportional duration (5.5s..14s)
+            dur_ms = max(5500, min(14000, 3800 + len(clean) * 48))
+        else:
+            dur_ms = max(1000, min(120000, int(duration_ms)))
+
+        self._annotations.append(
+            _ActiveAnnotation(
+                kind=AnnotationKind.TEXT,
+                x=cx,
+                y=cy,
+                x2=None,
+                y2=None,
+                points=[],
+                radius=28.0,
+                text=clean,
+                color=qcolor,
+                font_size=font_size or 24,
+                created_at=now,
+                duration_s=dur_ms / 1000.0,
+                precise=False,
+                persistent=False,
+                is_screen_message=True,
+            )
+        )
+        if len(self._annotations) > 28:
+            self._annotations = self._annotations[-28:]
+        self.update()
+
+    def _primary_logical_bounds(self) -> ScreenRegion:
+        if self._screen_mappings:
+            for m in self._screen_mappings:
+                if m.physical.left <= 0 < m.physical.right and m.physical.top <= 0 < m.physical.bottom:
+                    return m.logical
+            return self._screen_mappings[0].logical
+        return self._logical_desktop
+
     def add_annotations(self, specs: list[AnnotationSpec], mapper: CoordinateMapper) -> None:
         now = time.monotonic()
+        if any(s.replace for s in specs):
+            self._annotations = [a for a in self._annotations if a.kind == AnnotationKind.RIPPLE]
         for spec in specs:
             sx, sy = mapper.norm_to_screen(spec.x, spec.y)
             lx, ly = self._screen_to_canvas(sx, sy)
@@ -146,12 +223,22 @@ class SkydiveOverlayCanvas(QWidget):
                 sx2, sy2 = mapper.norm_to_screen(spec.x2, spec.y2)
                 lx2, ly2 = self._screen_to_canvas(sx2, sy2)
 
-            color_hex = spec.color or (
-                self._theme.highlight if spec.kind == AnnotationKind.ARROW else self._theme.accent
-            )
+            canvas_points: list[tuple[float, float]] = []
+            for pnx, pny in spec.points:
+                psx, psy = mapper.norm_to_screen(pnx, pny)
+                canvas_points.append(self._screen_to_canvas(psx, psy))
+
+            if spec.color:
+                color_hex = spec.color
+            elif spec.kind == AnnotationKind.TEXT:
+                color_hex = "#FFFFFF"
+            elif spec.kind == AnnotationKind.ARROW:
+                color_hex = self._theme.highlight
+            else:
+                color_hex = self._theme.accent
             qcolor = QColor(color_hex)
             if not qcolor.isValid():
-                qcolor = QColor(self._theme.accent)
+                qcolor = QColor("#FFFFFF" if spec.kind == AnnotationKind.TEXT else self._theme.accent)
 
             if spec.precise:
                 phys_to_logi = self._physical_to_logical_scale_at(sx, sy)
@@ -166,24 +253,30 @@ class SkydiveOverlayCanvas(QWidget):
                     y=ly,
                     x2=lx2,
                     y2=ly2,
+                    points=canvas_points,
                     radius=radius_logical,
                     text=spec.text,
                     color=qcolor,
+                    font_size=spec.font_size,
                     created_at=now,
                     duration_s=spec.duration_ms / 1000.0,
                     precise=bool(spec.precise),
+                    persistent=bool(spec.persistent),
+                    is_screen_message=False,
                 )
             )
         # Keep annotation list bounded
-        if len(self._annotations) > 24:
-            self._annotations = self._annotations[-24:]
+        if len(self._annotations) > 28:
+            self._annotations = self._annotations[-28:]
         self.update()
 
     def _tick(self) -> None:
         now = time.monotonic()
         before_a = len(self._annotations)
         before_g = len(self._ghost_trail)
-        self._annotations = [a for a in self._annotations if (now - a.created_at) < a.duration_s]
+        self._annotations = [
+            a for a in self._annotations if a.persistent or (now - a.created_at) < a.duration_s
+        ]
         self._ghost_trail = [pt for pt in self._ghost_trail if (now - pt[2]) < 0.45]
         if (
             self._annotations
@@ -242,9 +335,13 @@ class SkydiveOverlayCanvas(QWidget):
 
         for ann in self._annotations:
             age = now - ann.created_at
-            progress = max(0.0, min(1.0, age / max(0.05, ann.duration_s)))
-            # Smooth fade-out in final 25% of lifetime
-            fade = 1.0 if progress < 0.75 else max(0.0, 1.0 - (progress - 0.75) / 0.25)
+            if ann.persistent:
+                progress = 0.0
+                fade = 1.0
+            else:
+                progress = max(0.0, min(1.0, age / max(0.05, ann.duration_s)))
+                # Smooth fade-out in final 25% of lifetime
+                fade = 1.0 if progress < 0.75 else max(0.0, 1.0 - (progress - 0.75) / 0.25)
             pulse = 1.0 + 0.06 * math.sin(age * 6.5)
             self._draw_annotation(painter, ann, age, progress, fade, pulse, scale)
 
@@ -420,8 +517,121 @@ class SkydiveOverlayCanvas(QWidget):
                 self._draw_label_pill(painter, sx, sy - 20.0 * scale, ann.text, col, fade, scale)
             return
 
+        if ann.kind == AnnotationKind.LINE:
+            tx = ann.x2 if ann.x2 is not None else ann.x + 120.0 * scale
+            ty = ann.y2 if ann.y2 is not None else ann.y
+            pen = QPen(col, 3.6 * scale, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(ann.x, ann.y), QPointF(tx, ty))
+            if ann.text:
+                self._draw_label_pill(
+                    painter, (ann.x + tx) / 2.0, min(ann.y, ty) - 18.0 * scale, ann.text, col, fade, scale
+                )
+            return
+
+        if ann.kind == AnnotationKind.FREEHAND:
+            pts = ann.points
+            if len(pts) < 2 and ann.x2 is not None and ann.y2 is not None:
+                pts = [(ann.x, ann.y), (ann.x2, ann.y2)]
+            if len(pts) >= 2:
+                path = QPainterPath()
+                path.moveTo(pts[0][0], pts[0][1])
+                for px_i, py_i in pts[1:]:
+                    path.lineTo(px_i, py_i)
+                pen = QPen(
+                    col,
+                    3.6 * scale,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(path)
+                if ann.text:
+                    self._draw_label_pill(painter, pts[0][0], pts[0][1] - 20.0 * scale, ann.text, col, fade, scale)
+            return
+
+        if ann.kind == AnnotationKind.TEXT:
+            self._draw_screen_text(
+                painter,
+                ann.x,
+                ann.y,
+                ann.text,
+                ann.color,
+                fade,
+                scale,
+                font_size=ann.font_size,
+                boxed=ann.is_screen_message,
+            )
+            return
+
         if ann.kind == AnnotationKind.LABEL:
-            self._draw_label_pill(painter, ann.x, ann.y, ann.text or "Target", col, fade, scale)
+            if ann.font_size and ann.font_size >= 30:
+                self._draw_screen_text(
+                    painter, ann.x, ann.y, ann.text or "Target", ann.color, fade, scale, font_size=ann.font_size
+                )
+            else:
+                self._draw_label_pill(painter, ann.x, ann.y, ann.text or "Target", col, fade, scale)
+
+    def _draw_screen_text(
+        self,
+        painter: QPainter,
+        cx: float,
+        cy: float,
+        text: str,
+        color: QColor,
+        fade: float,
+        scale: float = 1.0,
+        *,
+        font_size: int | None = None,
+        boxed: bool = False,
+    ) -> None:
+        """Render clean, Skydive-style on-screen text directly on the desktop (supports color, size, multi-line)."""
+        if not text:
+            return
+        base_pt = font_size if font_size is not None else 28
+        scaled_pt = max(12, min(260, int(round(base_pt * min(1.75, scale)))))
+        weight = QFont.Weight.Bold if base_pt >= 36 else QFont.Weight.DemiBold
+        font = QFont("Segoe UI", scaled_pt, weight)
+        painter.setFont(font)
+        fm = QFontMetricsF(font)
+
+        max_text_w = max(240.0, min(self.width() * 0.72, 1100.0 * min(1.5, scale)))
+        flags = int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap)
+        bounds = fm.boundingRect(QRectF(0.0, 0.0, max_text_w, max(200.0, self.height() * 0.65)), flags, text)
+
+        pad_x = (22.0 if boxed else 14.0) * min(1.5, scale)
+        pad_y = (14.0 if boxed else 8.0) * min(1.5, scale)
+        tw = min(self.width() - 24.0 * scale, bounds.width() + 2.0 * pad_x)
+        th = min(self.height() - 24.0 * scale, bounds.height() + 2.0 * pad_y)
+        margin = 16.0 * scale
+        x = max(margin, min(self.width() - tw - margin, cx - tw / 2.0))
+        y = max(margin, min(self.height() - th - margin, cy - th / 2.0))
+        rect = QRectF(x, y, tw, th)
+
+        # Clean translucent backdrop for readability over busy desktop apps
+        bg = QColor(12, 16, 26, int((208 if boxed else 148) * fade))
+        painter.setBrush(QBrush(bg))
+        if boxed:
+            border = QColor(self._theme.accent)
+            border.setAlpha(int(175 * fade))
+            painter.setPen(QPen(border, 1.8 * scale))
+        else:
+            painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(rect, 12.0 * min(1.5, scale), 12.0 * min(1.5, scale))
+
+        text_rect = rect.adjusted(pad_x * 0.5, pad_y * 0.5, -pad_x * 0.5, -pad_y * 0.5)
+        # Subtle crisp drop shadow so colored/large text pops clearly
+        shadow = QColor(0, 0, 0, int(190 * fade))
+        painter.setPen(shadow)
+        off = max(1.5, scaled_pt * 0.04)
+        painter.drawText(text_rect.translated(off, off), flags, text)
+
+        txt_col = QColor(color)
+        txt_col.setAlpha(int(250 * fade))
+        painter.setPen(txt_col)
+        painter.drawText(text_rect, flags, text)
 
     def _draw_label_pill(
         self,

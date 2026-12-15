@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import queue
 import re
@@ -22,10 +23,13 @@ from local_skydive.control.app_launcher import (
 )
 from local_skydive.control.win32_input import Win32Controller
 from local_skydive.control.window_info import (
+    UIA_CONTROL_TYPE_NAMES,
+    get_focused_uia_control_type,
     get_foreground_window_context,
     get_uia_element_at_point,
     get_uia_element_name_at_point,
     get_window_context_at_point,
+    is_current_process_elevated,
     probe_uia_elements_at_points,
     restore_foreground_window,
 )
@@ -42,18 +46,56 @@ from local_skydive.models import (
 )
 from local_skydive.safety.guard import SafetyGuard, is_global_shell_hotkey
 from local_skydive.vision.annotations import refine_annotations
-from local_skydive.vision.capture import ScreenStream
+from local_skydive.vision.capture import ScreenStream, frame_diff_score
+from local_skydive.vision.click_target import resolve_safe_click_target
 from local_skydive.vision.coordinates import CoordinateMapper
 
 CONFIRM_YES_WORDS = frozenset({"yes", "yeah", "yep", "approve", "approved", "confirm", "go", "go ahead", "ok", "okay", "do it", "proceed"})
 CONFIRM_NO_WORDS = frozenset({"no", "nope", "deny", "denied", "cancel", "stop", "abort", "don't", "dont", "reject"})
 RESUME_WORDS = frozenset({"resume", "continue", "keep going", "carry on", "go on", "resume task", "continue task"})
 MAX_SESSION_MEMORY = 12
+MOTION_NUDGE_STEPS = 2
+MAX_CONTINUOUS_MOTION_STEPS = 4
+
+# OS input action types that rely on Win32 SendInput (subject to UIPI on elevated windows)
+_SEND_INPUT_ACTION_TYPES: frozenset[ActionType] = frozenset(
+    {
+        ActionType.CLICK,
+        ActionType.DOUBLE_CLICK,
+        ActionType.RIGHT_CLICK,
+        ActionType.MOVE,
+        ActionType.DRAG,
+        ActionType.SCROLL,
+        ActionType.TYPE_TEXT,
+        ActionType.HOTKEY,
+    }
+)
 
 _SPEECH_REQUEST_RE = re.compile(
     r"\?|\b(?:what(?:'s|s)?|how|why|who|when|which|tell\s+me|read\b|explain|describe|summarize|answer|say\b|speak\b|is\s+there|are\s+there|do\s+i|can\s+i)\b",
     re.IGNORECASE,
 )
+
+# Matches pure stop/cancel voice or text commands while a task is actively running (without a replacement command)
+_STOP_COMMAND_RE = re.compile(
+    r"^(?:(?:ok(?:ay)?|alright|all\s+right|hey|please|just|actually|no)\s*,?\s*)*"
+    r"(?:"
+    r"(?:stop|cancel|abort)(?:\s+(?:it|that|this|now|please|doing\s+(?:that|this)|moving(?:\s+(?:the\s+)?(?:cursor|mouse|it))?(?:\s+in\s+circles)?(?:\s+anymore)?))?"
+    r"|never\s*mind"
+    r"|(?:that'?s\s+)?enough(?:\s+for\s+now)?"
+    r"|(?:do\s+not|don'?t)\s+(?:move|do|keep)(?:\s+(?:the\s+)?(?:cursor|mouse|it|that|this))?(?:\s+in\s+circles)?(?:\s+anymore)?"
+    r")"
+    r"(?:\s*,?\s*(?:please|thanks|thank\s+you|now|anymore))*[.!?]*$",
+    re.IGNORECASE,
+)
+
+
+def is_stop_command(text: str) -> bool:
+    """Return True if `text` is a standalone stop/cancel utterance (with no follow-up action)."""
+    clean = " ".join((text or "").strip().split())
+    if not clean:
+        return False
+    return bool(_STOP_COMMAND_RE.match(clean))
 
 
 def _goal_requests_speech(goal: str) -> bool:
@@ -85,11 +127,13 @@ class _QueuedTask:
     step_offset: int = 0
 
 
-def _find_uia_element_name(ui_elements: list[dict[str, object]], px: int, py: int) -> str:
-    """Return the best matching UIA element name containing or nearest to physical point (px, py)."""
+def _find_uia_element_info(
+    ui_elements: list[dict[str, object]], px: int, py: int
+) -> dict[str, object] | None:
+    """Return the best matching UIA element dict containing or nearest to physical point (px, py)."""
     if not ui_elements:
-        return ""
-    best_rect_name = ""
+        return None
+    best_rect_el: dict[str, object] | None = None
     best_rect_area: int | None = None
     no_rect_elements: list[dict[str, object]] = []
     for el in ui_elements:
@@ -112,16 +156,16 @@ def _find_uia_element_name(ui_elements: list[dict[str, object]], px: int, py: in
                 area = max(1, (right - left) * (bottom - top))
                 if best_rect_area is None or area < best_rect_area:
                     best_rect_area = area
-                    best_rect_name = name
+                    best_rect_el = el
         else:
             no_rect_elements.append(el)
-    if best_rect_name:
-        return best_rect_name
+    if best_rect_el is not None:
+        return best_rect_el
 
     # Only use center-point proximity fallback for elements lacking an explicit bounding rect,
     # so clicking near (but outside) a neighboring rect-bearing button never shadows ElementFromPoint.
     best_dist = 48.0
-    best_name = ""
+    best_el: dict[str, object] | None = None
     for el in no_rect_elements:
         name = str(el.get("name", "") or "").strip()
         if not name or "cx" not in el or "cy" not in el:
@@ -134,8 +178,41 @@ def _find_uia_element_name(ui_elements: list[dict[str, object]], px: int, py: in
         dist = math.hypot(px - cx, py - cy)
         if dist <= best_dist:
             best_dist = dist
-            best_name = name
-    return best_name
+            best_el = el
+    return best_el
+
+
+def _find_uia_element_name(ui_elements: list[dict[str, object]], px: int, py: int) -> str:
+    """Return the best matching UIA element name containing or nearest to physical point (px, py)."""
+    info = _find_uia_element_info(ui_elements, px, py)
+    return str(info.get("name", "") or "").strip() if info else ""
+
+
+def _action_signature(action: ActionSpec) -> tuple[object, ...] | None:
+    """Coarse signature for detecting repeated stagnant mutating actions across steps."""
+    if action.type in {
+        ActionType.CLICK,
+        ActionType.DOUBLE_CLICK,
+        ActionType.RIGHT_CLICK,
+    }:
+        bx = round((action.x or 0.0) / 40.0)
+        by = round((action.y or 0.0) / 40.0)
+        return (action.type.value, bx, by, action.button)
+    if action.type == ActionType.DRAG:
+        return (
+            "drag",
+            round((action.x or 0.0) / 40.0),
+            round((action.y or 0.0) / 40.0),
+            round((action.end_x or 0.0) / 40.0),
+            round((action.end_y or 0.0) / 40.0),
+        )
+    if action.type == ActionType.SCROLL:
+        sy = 0 if action.delta_y == 0 else (1 if action.delta_y > 0 else -1)
+        sx = 0 if action.delta_x == 0 else (1 if action.delta_x > 0 else -1)
+        return ("scroll", sx, sy)
+    if action.type == ActionType.HOTKEY:
+        return ("hotkey", tuple(k.strip().lower() for k in action.keys))
+    return None
 
 
 @dataclass
@@ -145,6 +222,7 @@ class OrchestratorCallbacks:
     on_clear_annotations: Callable[[], None] | None = None
     on_speech: Callable[[str], None] | None = None
     on_log: Callable[[str], None] | None = None
+    on_debug_log: Callable[[str], None] | None = None
     on_metrics: Callable[[InferenceMetrics], None] | None = None
     on_confirmation_request: Callable[[ConfirmationRequest], None] | None = None
     on_confirmation_closed: Callable[[], None] | None = None
@@ -171,13 +249,19 @@ class SkydiveOrchestrator:
         window_focus_restorer: Callable[[int], bool] | None = None,
         app_launcher: Callable[[str, bool], LaunchResult] | None = None,
         app_resolver: Callable[[str], InstalledApp | None] | None = None,
+        process_elevated_provider: Callable[[], bool] | None = None,
+        focused_control_type_provider: Callable[[], int] | None = None,
     ) -> None:
         self.config = config
         self.screen = screen
         self.vlm = vlm
         self.callbacks = callbacks or OrchestratorCallbacks()
         self.safety_guard = safety_guard or SafetyGuard(config.safety)
+        self._is_process_elevated = process_elevated_provider or is_current_process_elevated
         self._window_provider = window_provider or get_foreground_window_context
+        self._focused_control_type_provider = focused_control_type_provider or (
+            None if window_provider is not None else get_focused_uia_control_type
+        )
         self._point_window_provider = point_window_provider or (
             None if window_provider is not None else get_window_context_at_point
         )
@@ -223,6 +307,8 @@ class SkydiveOrchestrator:
         self._override_reason: str = ""
         self._resume_pending: bool = False
         self._session_memory: list[str] = []
+        self._active_overlay_notes: list[str] = []
+        self._agent_typed_hwnds: set[int] = set()
         self._confirm_event = threading.Event()
         self._confirm_approved: bool = False
         self._waiting_confirm = False
@@ -258,6 +344,7 @@ class SkydiveOrchestrator:
         reset_to_idle = False
         with self._state_lock:
             self._session_memory.clear()
+            self._active_overlay_notes.clear()
             self._paused_task = None
             self._resume_pending = False
             if self._state == SessionState.PAUSED_USER_OVERRIDE:
@@ -321,16 +408,26 @@ class SkydiveOrchestrator:
                 self._fold_paused_into_memory_locked()
                 self._resume_pending = True
 
-            # 3. If currently running a task, live-redirect the active session!
+            # 3. If currently running a task, stop immediately on pure stop/cancel commands,
+            #    otherwise live-redirect the active session!
             if self._state in {
                 SessionState.SEEING,
                 SessionState.THINKING,
                 SessionState.ACTING,
             }:
-                self._pending_redirect = clean
-                self._redirect_event.set()
-                self._emit_log(f"Live {source} redirect: {clean}")
-                return
+                if is_stop_command(clean):
+                    stop_reason = f"Stopped by {source} command: {clean}"
+                else:
+                    self._pending_redirect = clean
+                    self._redirect_event.set()
+                    self._emit_log(f"Live {source} redirect: {clean}")
+                    return
+            else:
+                stop_reason = ""
+
+        if stop_reason:
+            self.stop_active_task(stop_reason)
+            return
 
         # 4. Otherwise enqueue a new task (run_task clears per-task cancellation flags on start)
         self._command_queue.put(_QueuedTask(goal=clean, source=source))
@@ -399,6 +496,26 @@ class SkydiveOrchestrator:
         self._set_state(SessionState.PAUSED_USER_OVERRIDE, f"Paused: {reason}")
         self._emit_log(f"Human override triggered: {reason}")
 
+    def stop_active_task(self, reason: str = "Stopped by user") -> None:
+        """Stop the currently running task cleanly without wiping unrelated short-term session memory."""
+        self._abort_event.set()
+        with self._state_lock:
+            self._pending_redirect = None
+            self._paused_task = None
+            self._resume_pending = False
+            self._active_overlay_notes.clear()
+            if self._waiting_confirm:
+                self._confirm_approved = False
+                self._confirm_event.set()
+        self._set_ai_acting(False)
+        self.screen.reset_zoom()
+        if self.callbacks.on_confirmation_closed:
+            self.callbacks.on_confirmation_closed()
+        if self.callbacks.on_clear_annotations:
+            self.callbacks.on_clear_annotations()
+        self._set_state(SessionState.IDLE, reason)
+        self._emit_log(reason)
+
     def abort_session(self, reason: str = "Aborted by user (Esc x2)") -> None:
         """Hard-stop the entire active session, cancel in-flight inference, and clear overlays & memory."""
         self._abort_event.set()
@@ -408,6 +525,8 @@ class SkydiveOrchestrator:
             self._paused_task = None
             self._resume_pending = False
             self._session_memory.clear()
+            self._active_overlay_notes.clear()
+            self._agent_typed_hwnds.clear()
             if self._waiting_confirm:
                 self._confirm_approved = False
                 self._confirm_event.set()
@@ -535,9 +654,22 @@ class SkydiveOrchestrator:
         if self.callbacks.on_log:
             self.callbacks.on_log(msg)
 
+    def _emit_debug(self, msg: str) -> None:
+        if self.callbacks.on_debug_log:
+            self.callbacks.on_debug_log(msg)
+
     def _emit_speech(self, text: str) -> None:
-        if text.strip() and self.callbacks.on_speech:
-            self.callbacks.on_speech(text.strip())
+        clean = text.strip()
+        if clean:
+            with self._state_lock:
+                self._active_overlay_notes = [
+                    n for n in self._active_overlay_notes if not n.startswith("screen_text ")
+                ]
+                self._active_overlay_notes.append(f"screen_text {clean[:140]!r}")
+                if len(self._active_overlay_notes) > 12:
+                    self._active_overlay_notes = self._active_overlay_notes[-12:]
+            if self.callbacks.on_speech:
+                self.callbacks.on_speech(clean)
 
     def _worker_loop(self) -> None:
         while not self._shutdown_event.is_set():
@@ -559,6 +691,39 @@ class SkydiveOrchestrator:
                 self._set_state(SessionState.ERROR, str(exc))
                 self._emit_log(f"Task error: {exc}")
 
+    def _resolve_target_element_info(
+        self,
+        observed_window: WindowContext,
+        target_window: WindowContext | None,
+        px: int,
+        py: int,
+    ) -> dict[str, object] | None:
+        """Resolve UIA element metadata at physical point (px, py) from live probe or cached tree."""
+        if target_window is not None and (
+            target_window.is_elevated or target_window.pid == self.safety_guard.own_pid
+        ):
+            return None
+        same_window = target_window is None or target_window.hwnd in (0, observed_window.hwnd)
+        if self._point_element_info_provider is not None:
+            try:
+                probed = self._point_element_info_provider(px, py)
+                if isinstance(probed, dict):
+                    return probed
+            except Exception:
+                pass
+        if same_window:
+            cached = _find_uia_element_info(observed_window.ui_elements, px, py)
+            if cached is not None:
+                return cached
+        if self._point_element_provider is not None:
+            try:
+                name = str(self._point_element_provider(px, py) or "").strip()
+                if name:
+                    return {"name": name, "type": 0}
+            except Exception:
+                return None
+        return None
+
     def _resolve_target_element_name(
         self,
         observed_window: WindowContext,
@@ -567,21 +732,65 @@ class SkydiveOrchestrator:
         py: int,
     ) -> str:
         """Resolve UIA element name at physical point (px, py) from cached UIA tree or point probe."""
-        if target_window is not None and (
-            target_window.is_elevated or target_window.pid == self.safety_guard.own_pid
-        ):
-            return ""
-        same_window = target_window is None or target_window.hwnd in (0, observed_window.hwnd)
-        if same_window:
-            cached = _find_uia_element_name(observed_window.ui_elements, px, py)
-            if cached:
-                return cached
-        if self._point_element_provider is not None:
-            try:
-                return str(self._point_element_provider(px, py) or "").strip()
-            except Exception:
-                return ""
-        return ""
+        info = self._resolve_target_element_info(observed_window, target_window, px, py)
+        return str(info.get("name", "") or "").strip() if info else ""
+
+    @staticmethod
+    def _format_actions_debug(actions: Sequence[ActionSpec]) -> str:
+        compact: list[dict[str, object]] = []
+        for a in actions:
+            item: dict[str, object] = {"type": a.type.value}
+            if a.x is not None and a.y is not None:
+                item["x"] = round(a.x, 1)
+                item["y"] = round(a.y, 1)
+            if a.end_x is not None and a.end_y is not None:
+                item["end_x"] = round(a.end_x, 1)
+                item["end_y"] = round(a.end_y, 1)
+            if a.keys:
+                item["keys"] = list(a.keys)
+            if a.text:
+                item["text"] = a.text[:60] + ("..." if len(a.text) > 60 else "")
+            if a.delta_y or a.delta_x:
+                item["delta"] = [a.delta_x, a.delta_y]
+            if a.target_description:
+                item["target"] = a.target_description[:80]
+            if a.risk_hint != "low":
+                item["risk"] = a.risk_hint
+            compact.append(item)
+        return json.dumps(compact, ensure_ascii=False)
+
+    def _check_uipi_elevated_window(
+        self,
+        action: ActionSpec,
+        live_win: WindowContext,
+        target_win: WindowContext | None,
+        extra_wins: Sequence[WindowContext],
+    ) -> WindowContext | None:
+        """Return an elevated WindowContext that will block Win32 SendInput via UIPI, or None."""
+        if action.type not in _SEND_INPUT_ACTION_TYPES:
+            return None
+        if self._is_process_elevated():
+            return None
+        if target_win is not None and target_win.is_elevated:
+            return target_win
+        for win in extra_wins:
+            if win.is_elevated:
+                return win
+        if live_win.is_elevated:
+            # If pointer targets a non-elevated window while an elevated window holds foreground,
+            # attempt to transfer foreground focus before concluding UIPI blocks SendInput.
+            if (
+                target_win is not None
+                and not target_win.is_elevated
+                and target_win.hwnd > 0
+                and self._window_focus_restorer is not None
+                and self._window_focus_restorer(target_win.hwnd)
+            ):
+                refreshed = self._window_provider(include_uia=False)
+                if not refreshed.is_elevated:
+                    return None
+            return live_win
+        return None
 
     def run_task(
         self,
@@ -607,9 +816,23 @@ class SkydiveOrchestrator:
 
         history: list[str] = list(resume_history) if resume_history else []
         current_goal = goal
+        redirected_from_goal: str | None = None
         consecutive_zooms = 0
         total_zooms = 0
         consecutive_launch_failures = 0
+        consecutive_input_failures = 0
+        consecutive_move_only_steps = 0
+        stagnant_same_action = 0
+        no_change_mutating_steps = 0
+        prev_step_thumb = None
+        prev_step_region = None
+        prev_step_hwnd = 0
+        prev_step_title = ""
+        prev_step_sig: tuple[object, ...] | None = None
+        last_step_mutated = False
+        last_step_sig: tuple[object, ...] | None = None
+        last_step_had_open_or_type = False
+        prefetched_frame = None
         steps_done = 0
         last_speech = ""
         with self._state_lock:
@@ -640,7 +863,7 @@ class SkydiveOrchestrator:
                     if self._active_task is not None:
                         self._active_task.step_offset = global_step
 
-                # Consume any live redirect feedback from voice/text
+                # Consume any live redirect feedback from voice/text and make it the active goal
                 interjection: str | None = None
                 if self._redirect_event.is_set():
                     with self._state_lock:
@@ -648,30 +871,133 @@ class SkydiveOrchestrator:
                         self._pending_redirect = None
                         self._redirect_event.clear()
                     if interjection:
-                        history.append(f"User redirected: {interjection}")
+                        if interjection.strip().lower() != current_goal.strip().lower():
+                            redirected_from_goal = current_goal
+                            history.append(
+                                f"Previous goal ({current_goal!r}) superseded by user redirect: {interjection}"
+                            )
+                            current_goal = interjection
+                            with self._state_lock:
+                                if self._active_task is not None:
+                                    self._active_task.goal = current_goal
+                        else:
+                            history.append(f"User redirected: {interjection}")
+                        # Fresh user direction resets continuous-motion & stagnation counters
+                        consecutive_move_only_steps = 0
+                        stagnant_same_action = 0
+                        no_change_mutating_steps = 0
+                        consecutive_input_failures = 0
+                        last_step_mutated = False
+                        last_step_sig = None
 
-                # 1. SEE: Grab fresh frame from RAM ring buffer + derive exact matching CoordinateMapper
+                # 1. SEE: Grab fresh frame (or reuse settled frame) + run JPEG encode & UIA lookup in parallel!
                 if not self._set_running_state(SessionState.SEEING, f"Step {global_step}: Observing desktop"):
                     break
-                frame = self.screen.latest_frame(max_age_s=0.35)
+                if (
+                    prefetched_frame is not None
+                    and prefetched_frame.region == self.screen.mapper.capture_region
+                    and (time.monotonic() - prefetched_frame.timestamp) <= 0.25
+                ):
+                    frame = prefetched_frame
+                else:
+                    frame = self.screen.latest_frame(max_age_s=0.25)
+                prefetched_frame = None
                 mapper = CoordinateMapper(
                     virtual_desktop=frame.virtual_desktop,
                     capture_region=frame.region,
                 )
+
+                is_fastest = self.config.control.speed_mode == "fastest"
+                send_max_w = min(self.config.vision.max_send_width, 1152) if is_fastest else self.config.vision.max_send_width
+                send_max_h = min(self.config.vision.max_send_height, 648) if is_fastest else self.config.vision.max_send_height
+                uia_budget_ms = min(self.config.vision.uia_timeout_ms, 50) if is_fastest else self.config.vision.uia_timeout_ms
+
+                win_holder: list[WindowContext] = []
+                win_err: list[Exception] = []
+
+                def _fetch_window(
+                    _inc: bool = self.config.vision.include_uia_elements,
+                    _budget: int = uia_budget_ms,
+                    _holder: list[WindowContext] = win_holder,
+                    _err: list[Exception] = win_err,
+                ) -> None:
+                    try:
+                        _holder.append(
+                            self._window_provider(include_uia=_inc, uia_timeout_ms=_budget)
+                        )
+                    except Exception as exc:
+                        _err.append(exc)
+
+                win_thread = threading.Thread(target=_fetch_window, name="skydive-see-uia", daemon=True)
+                win_thread.start()
                 data_url, img_size = frame.encode_jpeg_base64(
-                    max_width=self.config.vision.max_send_width,
-                    max_height=self.config.vision.max_send_height,
+                    max_width=send_max_w,
+                    max_height=send_max_h,
                     quality=self.config.vision.jpeg_quality,
                 )
-                window = self._window_provider(
-                    include_uia=self.config.vision.include_uia_elements,
-                    uia_timeout_ms=self.config.vision.uia_timeout_ms,
-                )
+                win_thread.join(timeout=max(0.5, uia_budget_ms / 1000.0 + 0.5))
+                if win_err:
+                    raise win_err[0]
+                window = win_holder[0] if win_holder else WindowContext()
 
                 if self._abort_event.is_set() or self._override_event.is_set() or self._shutdown_event.is_set():
                     break
                 if self._redirect_event.is_set():
                     continue
+
+                # Evaluate visual progress vs previous step to catch stagnant/unresponsive loops generally
+                if prev_step_thumb is not None and prev_step_region == frame.region:
+                    step_diff = frame_diff_score(prev_step_thumb, frame.thumbnail)
+                else:
+                    step_diff = 1.0
+                same_window_as_prev = window.hwnd == prev_step_hwnd and window.title == prev_step_title
+                if last_step_mutated:
+                    if same_window_as_prev and step_diff < 0.006:
+                        if last_step_sig is not None and last_step_sig == prev_step_sig:
+                            stagnant_same_action += 1
+                        else:
+                            stagnant_same_action = 1 if last_step_sig is not None else 0
+                        if step_diff < 0.003 and not last_step_had_open_or_type:
+                            no_change_mutating_steps += 1
+                    else:
+                        stagnant_same_action = 0
+                        no_change_mutating_steps = 0
+                    prev_step_sig = last_step_sig
+                prev_step_thumb = frame.thumbnail
+                prev_step_region = frame.region
+                prev_step_hwnd = window.hwnd
+                prev_step_title = window.title
+                last_step_mutated = False
+                last_step_sig = None
+                last_step_had_open_or_type = False
+
+                if stagnant_same_action >= 4 or no_change_mutating_steps >= 6:
+                    stop_msg = (
+                        "Stopped repeating actions with no visible UI progress "
+                        f"(same_action={stagnant_same_action}, no_change={no_change_mutating_steps})."
+                    )
+                    self._emit_log(stop_msg)
+                    self._emit_debug(f"Step {global_step}: {stop_msg}")
+                    spoken_stagnant = (
+                        "The screen isn't responding to those actions, so I stopped retrying. "
+                        "Let me know how you'd like to proceed."
+                    )
+                    self._emit_speech(spoken_stagnant)
+                    last_speech = spoken_stagnant
+                    history.append(stop_msg)
+                    break
+                if stagnant_same_action == 2 or no_change_mutating_steps == 3:
+                    history.append(
+                        "WARNING: Recent actions produced almost no visible UI change. "
+                        "Do NOT repeat the exact same click/drag—try a different target area, "
+                        "double_click, zoom_region, keyboard shortcut, or stop with status='needs_user'."
+                    )
+
+                uipi_active = bool(
+                    self._mode == InteractionMode.ACT
+                    and window.is_elevated
+                    and not self._is_process_elevated()
+                )
 
                 # 2. THINK: Stream VLM plan with instant cancellation support
                 if not self._set_running_state(
@@ -679,6 +1005,8 @@ class SkydiveOrchestrator:
                     f"Step {global_step}: Reasoning ({self.config.active_profile})",
                 ):
                     break
+                with self._state_lock:
+                    overlay_notes_snapshot = list(self._active_overlay_notes)
                 messages = [
                     {
                         "role": "system",
@@ -698,6 +1026,9 @@ class SkydiveOrchestrator:
                         recent_history=history,
                         user_interjection=interjection,
                         session_memory=prior_memory,
+                        previous_goal=redirected_from_goal,
+                        uipi_blocked_active_window=uipi_active,
+                        active_overlay_notes=overlay_notes_snapshot,
                     ),
                 ]
                 cancel_ev = _CompositeCancelEvent(
@@ -729,6 +1060,12 @@ class SkydiveOrchestrator:
                     f"Step {global_step} [{vlm_res.metrics.ttft_ms:.0f}ms TTFT, {vlm_res.metrics.tokens_per_sec:.1f} tok/s]: "
                     f"{turn.thought or turn.speech or '(no summary)'}"
                 )
+                self._emit_debug(
+                    f"Step {global_step} goal={current_goal!r} "
+                    f"win={window.title!r} proc={window.process_name!r} elevated={window.is_elevated} "
+                    f"diff={step_diff:.4f} status={turn.status} anns={len(turn.annotations)} "
+                    f"actions={self._format_actions_debug(turn.actions)}"
+                )
 
                 # 3. Prepare refined annotations & deferred speech
                 refined_annotations = refine_annotations(
@@ -745,9 +1082,30 @@ class SkydiveOrchestrator:
                     cur_mapper: CoordinateMapper = mapper,
                 ) -> None:
                     nonlocal annotations_emitted
-                    if not annotations_emitted and anns and self.callbacks.on_annotations:
-                        self.callbacks.on_annotations(anns, cur_mapper)
+                    if not annotations_emitted and anns:
+                        if self.callbacks.on_annotations:
+                            self.callbacks.on_annotations(anns, cur_mapper)
                         annotations_emitted = True
+                        non_ripple = [a for a in anns if a.kind != AnnotationKind.RIPPLE]
+                        if non_ripple:
+                            descs: list[str] = []
+                            for a in non_ripple:
+                                parts = [a.kind.value]
+                                if a.text:
+                                    parts.append(f"{a.text[:120]!r}")
+                                if a.color:
+                                    parts.append(f"color={a.color}")
+                                if a.font_size:
+                                    parts.append(f"size={a.font_size}")
+                                parts.append(f"at ({a.x:.0f},{a.y:.0f})")
+                                descs.append(" ".join(parts))
+                            with self._state_lock:
+                                if any(a.replace for a in non_ripple):
+                                    self._active_overlay_notes.clear()
+                                self._active_overlay_notes.extend(descs)
+                                if len(self._active_overlay_notes) > 12:
+                                    self._active_overlay_notes = self._active_overlay_notes[-12:]
+                            history.append("Drew on screen: " + "; ".join(descs))
 
                 # In GUIDE mode, never execute mutating OS input—only allow zoom/clear/done
                 actions = turn.actions
@@ -776,6 +1134,19 @@ class SkydiveOrchestrator:
                 )
                 goal_asks_speech = _goal_requests_speech(current_goal)
                 pending_speech = turn.speech.strip()
+                # If the model already drew explicit on-screen TEXT/LABEL matching its reply, avoid duplicating it
+                has_explicit_screen_text = any(
+                    a.kind in {AnnotationKind.TEXT, AnnotationKind.LABEL} and bool(a.text.strip())
+                    for a in refined_annotations
+                )
+                if has_explicit_screen_text and pending_speech:
+                    pending_low = pending_speech.lower()
+                    if any(
+                        pending_low in a.text.strip().lower() or a.text.strip().lower() in pending_low
+                        for a in refined_annotations
+                        if a.kind in {AnnotationKind.TEXT, AnnotationKind.LABEL} and a.text.strip()
+                    ):
+                        pending_speech = ""
                 if self._mode == InteractionMode.ACT and has_working_actions:
                     if turn.status == "continue" or (
                         has_launch_or_shell_action and not goal_asks_speech
@@ -798,6 +1169,8 @@ class SkydiveOrchestrator:
                 turn_blocked = False
                 launch_failed_this_turn = False
                 force_continue_after_open = False
+                executed_types_this_step: set[ActionType] = set()
+                step_sigs: list[tuple[object, ...]] = []
                 for idx, action in enumerate(actions):
                     if self._is_interrupted():
                         break
@@ -812,8 +1185,11 @@ class SkydiveOrchestrator:
                         should_stop = True
                         break
                     if action.type == ActionType.CLEAR_ANNOTATIONS:
+                        with self._state_lock:
+                            self._active_overlay_notes.clear()
                         if self.callbacks.on_clear_annotations:
                             self.callbacks.on_clear_annotations()
+                        history.append("Cleared screen annotations")
                         continue
                     if action.type == ActionType.ZOOM_REGION:
                         _emit_turn_annotations()
@@ -850,11 +1226,14 @@ class SkydiveOrchestrator:
                         break
                     consecutive_zooms = 0
 
-                    # Refresh foreground window, target window(s) beneath pointer coords, and UIA element name(s)
+                    # Refresh foreground window, target window(s) beneath pointer coords, and UIA element metadata
                     live_win = self._window_provider(include_uia=False)
                     target_win: WindowContext | None = None
                     extra_wins: list[WindowContext] = []
                     elem_names: list[str] = []
+                    target_control_type = 0
+                    exec_point_override: tuple[int, int] | None = None
+                    click_adjust_note = ""
                     is_pointer_action = action.type in {
                         ActionType.CLICK,
                         ActionType.DOUBLE_CLICK,
@@ -866,7 +1245,42 @@ class SkydiveOrchestrator:
                         tpx, tpy = mapper.norm_to_screen(action.x, action.y)
                         if self._point_window_provider is not None:
                             target_win = self._point_window_provider(tpx, tpy)
-                        start_elem = self._resolve_target_element_name(window, target_win, tpx, tpy)
+                        start_info = self._resolve_target_element_info(window, target_win, tpx, tpy)
+                        start_elem = str(start_info.get("name", "") or "").strip() if start_info else ""
+                        target_control_type = int(start_info.get("type", 0) or 0) if start_info else 0
+
+                        # General pre-click retargeting: avoid accidental row checkboxes/hover icons
+                        # when the user/model intended to open the enclosing list/table/tree item.
+                        if action.type in {ActionType.CLICK, ActionType.DOUBLE_CLICK}:
+                            same_win_cache = (
+                                window.ui_elements
+                                if (target_win is None or target_win.hwnd in (0, window.hwnd))
+                                else ()
+                            )
+                            resolved_click = resolve_safe_click_target(
+                                tpx,
+                                tpy,
+                                target_description=action.target_description,
+                                goal=current_goal,
+                                element_info=start_info,
+                                ui_elements=same_win_cache,
+                                point_element_info_provider=self._point_element_info_provider,
+                                desktop=mapper.virtual_desktop,
+                            )
+                            if resolved_click.adjusted:
+                                exec_point_override = (resolved_click.px, resolved_click.py)
+                                tpx, tpy = resolved_click.px, resolved_click.py
+                                if self._point_window_provider is not None:
+                                    target_win = self._point_window_provider(tpx, tpy)
+                                start_elem = resolved_click.element_name
+                                target_control_type = resolved_click.control_type
+                                orig_tag = UIA_CONTROL_TYPE_NAMES.get(
+                                    resolved_click.original_control_type, "sub-control"
+                                )
+                                click_adjust_note = (
+                                    f"adjusted from {orig_tag} {resolved_click.original_element_name!r} to row body"
+                                )
+                                self._emit_debug(f"Step {global_step}: {resolved_click.reason}")
                         if start_elem:
                             elem_names.append(start_elem)
 
@@ -891,6 +1305,15 @@ class SkydiveOrchestrator:
                             resolved_app = self._app_resolver(action.text)
                         except Exception:
                             resolved_app = None
+                    focused_ctype = 0
+                    if action.type == ActionType.HOTKEY and action.keys and self._focused_control_type_provider is not None:
+                        keys_norm = {k.strip().lower().replace("-", "_").replace(" ", "_") for k in action.keys}
+                        if keys_norm & {"delete", "del", "forward_delete"}:
+                            try:
+                                focused_ctype = int(self._focused_control_type_provider() or 0)
+                            except Exception:
+                                focused_ctype = 0
+                    agent_typed_here = bool(live_win.hwnd > 0 and live_win.hwnd in self._agent_typed_hwnds)
                     decision = self.safety_guard.evaluate(
                         action,
                         live_win,
@@ -898,6 +1321,18 @@ class SkydiveOrchestrator:
                         target_window=target_win,
                         extra_windows=extra_wins or None,
                         resolved_app=resolved_app,
+                        target_control_type=target_control_type,
+                        focused_control_type=focused_ctype,
+                        agent_typed_in_window=agent_typed_here,
+                    )
+
+                    self._emit_debug(
+                        f"Step {global_step} act[{idx}]={action.type.value} "
+                        f"target_win={(target_win.process_name if target_win else live_win.process_name)!r} "
+                        f"elem_type={UIA_CONTROL_TYPE_NAMES.get(target_control_type, target_control_type)} "
+                        f"elem={target_element_name[:60]!r} safety={decision.verdict.value}"
+                        + (f"({decision.rule_id})" if decision.rule_id else "")
+                        + (f" [{click_adjust_note}]" if click_adjust_note else "")
                     )
 
                     if decision.verdict == SafetyVerdict.BLOCK:
@@ -912,11 +1347,37 @@ class SkydiveOrchestrator:
                         should_stop = True
                         break
 
+                    # Proactive Windows UIPI check for elevated non-security windows (e.g. Task Manager,
+                    # Device Manager, elevated installers/IDEs) when Local Skydive runs non-elevated.
+                    uipi_win = self._check_uipi_elevated_window(action, live_win, target_win, extra_wins)
+                    if uipi_win is not None:
+                        elev_name = uipi_win.title or uipi_win.process_name or "this elevated window"
+                        uipi_log = (
+                            f"Windows UIPI blocked {action.type.value} on elevated window "
+                            f"{elev_name!r} ({uipi_win.process_name or 'unknown'}): "
+                            "Local Skydive is running without Administrator privileges."
+                        )
+                        self._emit_log(uipi_log)
+                        self._emit_debug(f"Step {global_step}: {uipi_log}")
+                        uipi_spoken = (
+                            f"I can't control {elev_name} because it's running as Administrator. "
+                            "Switch to another window or relaunch Local Skydive as Administrator."
+                        )
+                        self._emit_speech(uipi_spoken)
+                        last_speech = uipi_spoken
+                        pending_speech = ""
+                        history.append(uipi_log)
+                        turn_blocked = True
+                        should_stop = True
+                        break
+
                     if decision.verdict == SafetyVerdict.CONFIRM:
                         _emit_turn_annotations()
                         # Pause override watch while user interacts with ConfirmationCard
                         self._set_ai_acting(False)
-                        approved = self._request_user_confirmation(action, decision, mapper)
+                        approved = self._request_user_confirmation(
+                            action, decision, mapper, screen_point=exec_point_override
+                        )
                         if self._abort_event.is_set() or self._override_event.is_set() or self._shutdown_event.is_set():
                             break
                         if not approved:
@@ -986,10 +1447,13 @@ class SkydiveOrchestrator:
                             history.append(fail_msg)
                             continue
                         consecutive_launch_failures = 0
+                        consecutive_input_failures = 0
                         opened_name = launch_res.app_name or action.text
                         self._emit_log(f"Opened app: {opened_name}")
                         history.append(f"open_app({opened_name!r})")
                         mutated = True
+                        executed_types_this_step.add(ActionType.OPEN_APP)
+                        last_step_had_open_or_type = True
                         already_focused = bool(
                             opened_name
                             and (
@@ -1011,18 +1475,56 @@ class SkydiveOrchestrator:
                             break
                         continue
 
-                    executed = self._execute_action(action, mapper)
+                    executed = self._execute_action(
+                        action, mapper, override_point=exec_point_override
+                    )
                     if self._is_interrupted():
                         history.append(f"Interrupted during {self._summarize_action(action)}")
                         break
                     if not executed:
+                        input_err = str(getattr(self.controller, "last_error", "") or "")
+                        if input_err:
+                            consecutive_input_failures += 1
+                            fail_msg = f"OS input failed ({action.type.value}): {input_err}"
+                            self._emit_log(fail_msg)
+                            self._emit_debug(f"Step {global_step}: {fail_msg}")
+                            history.append(fail_msg)
+                            if consecutive_input_failures >= 2:
+                                blocked_spoken = (
+                                    "Windows blocked cursor or keyboard input on the active window. "
+                                    "It may be running as Administrator or locking pointer input."
+                                )
+                                self._emit_speech(blocked_spoken)
+                                last_speech = blocked_spoken
+                                pending_speech = ""
+                                turn_blocked = True
+                                should_stop = True
+                                break
+                            continue
                         msg = f"Skipped unsupported or aborted action: {self._summarize_action(action)}"
                         self._emit_log(msg)
                         history.append(msg)
                         continue
 
+                    consecutive_input_failures = 0
                     mutated = True
-                    history.append(self._summarize_action(action))
+                    executed_types_this_step.add(action.type)
+                    if action.type == ActionType.TYPE_TEXT:
+                        last_step_had_open_or_type = True
+                        if live_win.hwnd > 0:
+                            self._agent_typed_hwnds.add(live_win.hwnd)
+                    sig = _action_signature(action)
+                    if sig is not None:
+                        step_sigs.append(sig)
+
+                    summary = self._summarize_action(action)
+                    if click_adjust_note:
+                        summary = f"{summary} [{click_adjust_note}]"
+                    elif action.type in {ActionType.CLICK, ActionType.DOUBLE_CLICK} and target_element_name:
+                        tag = UIA_CONTROL_TYPE_NAMES.get(target_control_type, "")
+                        tag_prefix = f"{tag} " if tag else ""
+                        summary = f"{summary} [hit {tag_prefix}{target_element_name[:42]!r}]"
+                    history.append(summary)
 
                     # Wait for OS shell / focus change before executing batched follow-up input
                     if has_more_actions and not self._is_interrupted():
@@ -1045,9 +1547,42 @@ class SkydiveOrchestrator:
                             )
                             continue
 
-                    gap_s = self.config.control.action_gap_ms / 1000.0
-                    if gap_s > 0 and not self._is_interrupted():
+                    gap_ms = (
+                        min(5, self.config.control.action_gap_ms)
+                        if is_fastest
+                        else self.config.control.action_gap_ms
+                    )
+                    gap_s = gap_ms / 1000.0
+                    if gap_s > 0 and has_more_actions and not self._is_interrupted():
                         self._interruptible_sleep(gap_s)
+
+                # Update stagnation & finite continuous-motion trackers after step execution
+                if mutated:
+                    if executed_types_this_step and executed_types_this_step <= {
+                        ActionType.MOVE,
+                        ActionType.WAIT,
+                    }:
+                        if not should_stop and turn.status == "continue":
+                            consecutive_move_only_steps += 1
+                            if consecutive_move_only_steps >= MAX_CONTINUOUS_MOTION_STEPS:
+                                done_motion_msg = (
+                                    f"Auto-completed continuous pointer motion after "
+                                    f"{consecutive_move_only_steps} steps."
+                                )
+                                self._emit_log(done_motion_msg)
+                                self._emit_debug(f"Step {global_step}: {done_motion_msg}")
+                                history.append(done_motion_msg)
+                                should_stop = True
+                            elif consecutive_move_only_steps == MOTION_NUDGE_STEPS:
+                                history.append(
+                                    "Note: You have already demonstrated cursor motion across several steps. "
+                                    "Finish cleanly on the next step and set status='done' so the user "
+                                    "does not have to tell you to stop."
+                                )
+                    else:
+                        consecutive_move_only_steps = 0
+                        last_step_mutated = True
+                        last_step_sig = tuple(step_sigs) if step_sigs else None
 
                 if (
                     pending_speech
@@ -1073,11 +1608,22 @@ class SkydiveOrchestrator:
                 ):
                     break
 
-                # Wait briefly for desktop animations to settle before next vision turn
+                # Wait briefly for desktop UI to settle before next vision turn, tuned by action type & speed mode
                 if mutated and not self._is_interrupted():
-                    self.screen.wait_for_settle(
-                        min_wait_s=0.14, cancel_check=self._is_interrupted
-                    )
+                    if executed_types_this_step <= {ActionType.MOVE, ActionType.WAIT, ActionType.CLEAR_ANNOTATIONS}:
+                        pass  # Pure pointer motion needs zero post-step settle wait
+                    elif executed_types_this_step <= {ActionType.TYPE_TEXT, ActionType.HOTKEY, ActionType.SCROLL}:
+                        prefetched_frame = self.screen.wait_for_settle(
+                            min_wait_s=0.015 if is_fastest else 0.035,
+                            max_wait_s=0.10 if is_fastest else 0.22,
+                            cancel_check=self._is_interrupted,
+                        )
+                    else:
+                        prefetched_frame = self.screen.wait_for_settle(
+                            min_wait_s=0.02 if is_fastest else 0.05,
+                            max_wait_s=0.15 if is_fastest else 0.35,
+                            cancel_check=self._is_interrupted,
+                        )
 
             should_set_paused = False
             paused_detail = "Paused — user has control"
@@ -1123,23 +1669,26 @@ class SkydiveOrchestrator:
             self._set_ai_acting(False)
 
     def _request_user_confirmation(
-        self, action: ActionSpec, decision: SafetyDecision, mapper: CoordinateMapper
+        self,
+        action: ActionSpec,
+        decision: SafetyDecision,
+        mapper: CoordinateMapper,
+        *,
+        screen_point: tuple[int, int] | None = None,
     ) -> bool:
-        sx, sy = (
-            mapper.norm_to_screen(action.x, action.y)
-            if (action.x is not None and action.y is not None)
-            else (
-                mapper.virtual_desktop.left + mapper.virtual_desktop.width // 2,
-                mapper.virtual_desktop.top + mapper.virtual_desktop.height // 2,
-            )
-        )
+        if screen_point is not None:
+            sx, sy = screen_point
+        elif action.x is not None and action.y is not None:
+            sx, sy = mapper.norm_to_screen(action.x, action.y)
+        else:
+            sx = mapper.virtual_desktop.left + mapper.virtual_desktop.width // 2
+            sy = mapper.virtual_desktop.top + mapper.virtual_desktop.height // 2
         with self._state_lock:
             self._waiting_confirm = True
             self._confirm_approved = False
             self._confirm_event.clear()
 
         self._set_state(SessionState.WAITING_CONFIRMATION, decision.requires_summary or decision.reason)
-        self._emit_speech(f"Confirm: {decision.requires_summary or decision.reason}")
         if self.callbacks.on_confirmation_request:
             self.callbacks.on_confirmation_request(
                 ConfirmationRequest(action=action, decision=decision, screen_x=sx, screen_y=sy)
@@ -1160,58 +1709,71 @@ class SkydiveOrchestrator:
             self.callbacks.on_confirmation_closed()
         return approved
 
-    def _execute_action(self, action: ActionSpec, mapper: CoordinateMapper) -> bool:
+    def _execute_action(
+        self,
+        action: ActionSpec,
+        mapper: CoordinateMapper,
+        *,
+        override_point: tuple[int, int] | None = None,
+    ) -> bool:
         if action.type == ActionType.WAIT:
             self._interruptible_sleep(action.seconds)
             return True
 
         if action.type in {ActionType.CLICK, ActionType.DOUBLE_CLICK, ActionType.RIGHT_CLICK}:
-            if action.x is None or action.y is None:
+            if override_point is not None:
+                px, py = override_point
+            elif action.x is not None and action.y is not None:
+                px, py = mapper.norm_to_screen(action.x, action.y)
+            else:
                 return False
-            px, py = mapper.norm_to_screen(action.x, action.y)
+            clicks = 2 if action.type == ActionType.DOUBLE_CLICK else action.clicks
+            button = "right" if action.type == ActionType.RIGHT_CLICK else action.button
+            res = self.controller.click(px, py, mapper, button=button, clicks=clicks)
+            if res is False or self._is_interrupted():
+                return False
+            # Draw click ripple only after cursor actually moved and click landed
             if self.callbacks.on_annotations:
+                rnx, rny = mapper.screen_to_norm(px, py)
                 self.callbacks.on_annotations(
                     [
                         AnnotationSpec(
                             kind=AnnotationKind.RIPPLE,
-                            x=action.x,
-                            y=action.y,
+                            x=rnx,
+                            y=rny,
                             radius=22,
                             duration_ms=700,
                         )
                     ],
                     mapper,
                 )
-            clicks = 2 if action.type == ActionType.DOUBLE_CLICK else action.clicks
-            button = "right" if action.type == ActionType.RIGHT_CLICK else action.button
-            self.controller.click(px, py, mapper, button=button, clicks=clicks)
             return True
 
         if action.type == ActionType.MOVE:
             if action.x is not None and action.y is not None:
                 px, py = mapper.norm_to_screen(action.x, action.y)
-                self.controller.move_to(px, py, mapper, smooth=True)
-                return True
+                res = self.controller.move_to(px, py, mapper, smooth=True)
+                return res is not False
             return False
 
         if action.type == ActionType.DRAG:
             if None not in (action.x, action.y, action.end_x, action.end_y):
                 x1, y1 = mapper.norm_to_screen(action.x, action.y)  # type: ignore[arg-type]
                 x2, y2 = mapper.norm_to_screen(action.end_x, action.end_y)  # type: ignore[arg-type]
-                self.controller.drag(x1, y1, x2, y2, mapper, button=action.button)
-                return True
+                res = self.controller.drag(x1, y1, x2, y2, mapper, button=action.button)
+                return res is not False
             return False
 
         if action.type == ActionType.SCROLL:
             px = py = None
             if action.x is not None and action.y is not None:
                 px, py = mapper.norm_to_screen(action.x, action.y)
-            self.controller.scroll(px, py, mapper, delta_y=action.delta_y, delta_x=action.delta_x)
-            return True
+            res = self.controller.scroll(px, py, mapper, delta_y=action.delta_y, delta_x=action.delta_x)
+            return res is not False
 
         if action.type == ActionType.TYPE_TEXT:
-            self.controller.type_text(action.text, press_enter=action.press_enter)
-            return True
+            res = self.controller.type_text(action.text, press_enter=action.press_enter)
+            return res is not False
 
         if action.type == ActionType.HOTKEY:
             try:

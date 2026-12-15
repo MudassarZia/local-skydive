@@ -34,12 +34,14 @@ class SkydiveHudPill(QWidget):
     stop_clicked = Signal()
     mic_toggled = Signal(bool)
     mode_changed = Signal(str)
+    speed_mode_changed = Signal(str)
     profile_changed = Signal(str)
     pointer_speed_changed = Signal(float)
     theme_changed = Signal(str)
     safety_option_changed = Signal(str, bool)
     custom_instructions_changed = Signal(str)
     clear_overlay_clicked = Signal()
+    open_logs_clicked = Signal()
     quit_clicked = Signal()
 
     def __init__(
@@ -148,6 +150,19 @@ class SkydiveHudPill(QWidget):
         )
         cmd_row.addWidget(self._mode_combo)
 
+        self._speed_mode_combo = QComboBox()
+        self._speed_mode_combo.setObjectName("pillCombo")
+        self._speed_mode_combo.setToolTip("Speed mode: Default (smooth) vs Fastest (Skydive turbo speed)")
+        self._speed_mode_combo.addItem("Default", "default")
+        self._speed_mode_combo.addItem("Fastest", "fastest")
+        sm_idx = self._speed_mode_combo.findData(config.control.speed_mode)
+        if sm_idx >= 0:
+            self._speed_mode_combo.setCurrentIndex(sm_idx)
+        self._speed_mode_combo.currentIndexChanged.connect(
+            lambda _: self.speed_mode_changed.emit(str(self._speed_mode_combo.currentData()))
+        )
+        cmd_row.addWidget(self._speed_mode_combo)
+
         self._profile_combo = QComboBox()
         self._profile_combo.setObjectName("pillCombo")
         for pid, prof in config.profiles.items():
@@ -220,19 +235,17 @@ class SkydiveHudPill(QWidget):
         self._chk_terminals.toggled.connect(lambda v: self.safety_option_changed.emit("block_terminals", v))
         opts_row.addWidget(self._chk_terminals)
 
-        self._chk_tts = QCheckBox("Voice TTS")
-        self._chk_tts.setChecked(config.voice.tts_enabled)
-        self._chk_tts.setToolTip(
-            "Speak only when answering a question, confirming, or needing input (silent during normal tasks)"
-        )
-        self._chk_tts.toggled.connect(lambda v: self.safety_option_changed.emit("tts_enabled", v))
-        opts_row.addWidget(self._chk_tts)
-
         clear_btn = QPushButton("Clear Overlay")
         clear_btn.setObjectName("ghostBtn")
         clear_btn.setToolTip("Clear screen annotations and short-term session memory")
         clear_btn.clicked.connect(self.clear_overlay_clicked.emit)
         opts_row.addWidget(clear_btn)
+
+        logs_btn = QPushButton("Open Logs")
+        logs_btn.setObjectName("ghostBtn")
+        logs_btn.setToolTip("Open folder containing the past 10 debugging session logs")
+        logs_btn.clicked.connect(self.open_logs_clicked.emit)
+        opts_row.addWidget(logs_btn)
         opts_row.addStretch(1)
 
         drawer_layout.addLayout(opts_row)
@@ -307,6 +320,13 @@ class SkydiveHudPill(QWidget):
             self._mode_combo.blockSignals(True)
             self._mode_combo.setCurrentIndex(idx)
             self._mode_combo.blockSignals(False)
+
+    def set_speed_mode(self, speed_mode: str) -> None:
+        idx = self._speed_mode_combo.findData(speed_mode)
+        if idx >= 0 and self._speed_mode_combo.currentIndex() != idx:
+            self._speed_mode_combo.blockSignals(True)
+            self._speed_mode_combo.setCurrentIndex(idx)
+            self._speed_mode_combo.blockSignals(False)
 
     def set_profile(self, profile_id: str) -> None:
         idx = self._profile_combo.findData(profile_id)

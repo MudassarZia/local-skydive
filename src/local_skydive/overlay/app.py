@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
+from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from local_skydive.agent.orchestrator import (
+    ConfirmationRequest,
     OrchestratorCallbacks,
     SkydiveOrchestrator,
 )
@@ -16,12 +19,14 @@ from local_skydive.backend.server_manager import LocalServerManager, query_gpu_v
 from local_skydive.backend.vlm_client import InferenceMetrics, VLMClient
 from local_skydive.config import PRESET_THEMES, AppConfig, save_user_preferences
 from local_skydive.control.win32_input import enable_per_monitor_dpi_awareness
+from local_skydive.control.window_info import is_current_process_elevated
 from local_skydive.models import AnnotationSpec, InteractionMode, SessionState
 from local_skydive.overlay.canvas import SkydiveOverlayCanvas
 from local_skydive.overlay.confirm_dialog import ConfirmationCard
 from local_skydive.overlay.hud import SkydiveHudPill
 from local_skydive.overlay.win32_window import get_qt_logical_desktop, get_qt_screen_mappings
 from local_skydive.safety.input_monitor import GlobalInputMonitor
+from local_skydive.session_log import SessionLogStore
 from local_skydive.vision.capture import ScreenStream
 from local_skydive.vision.coordinates import CoordinateMapper
 from local_skydive.voice.stt import LocalVoiceListener
@@ -33,6 +38,7 @@ class _UiBridge(QObject):
 
     state_changed = Signal(object, str)
     annotations_received = Signal(object, object)
+    screen_text_received = Signal(str)
     clear_annotations = Signal()
     log_received = Signal(str)
     metrics_received = Signal(object)
@@ -54,6 +60,8 @@ class LocalSkydiveApp:
         *,
         launch_server: bool = True,
         persist_prefs: bool = True,
+        log_dir: Path | None = None,
+        persist_logs: bool | None = None,
     ) -> None:
         self.config = config
         self._launch_server = launch_server
@@ -74,6 +82,20 @@ class LocalSkydiveApp:
         self.server = LocalServerManager(config)
         self.vlm = VLMClient(config)
         self.speaker = LocalVoiceSpeaker(config.voice)
+
+        effective_persist_logs = persist_prefs if persist_logs is None else persist_logs
+        vdesk = self.screen.virtual_desktop
+        self.session_log = SessionLogStore(
+            log_dir=log_dir,
+            max_sessions=config.max_session_logs,
+            enabled=effective_persist_logs,
+            session_metadata={
+                "elevated": is_current_process_elevated(),
+                "profile": config.active_profile,
+                "mode": config.initial_mode,
+                "desktop": f"{vdesk.width}x{vdesk.height} ({vdesk.left},{vdesk.top})",
+            },
+        )
 
         self.bridge = _UiBridge()
         self.canvas = SkydiveOverlayCanvas(
@@ -96,13 +118,14 @@ class LocalSkydiveApp:
         )
 
         callbacks = OrchestratorCallbacks(
-            on_state_changed=lambda st, d: self.bridge.state_changed.emit(st, d),
+            on_state_changed=self._on_state_changed,
             on_annotations=lambda anns, m: self.bridge.annotations_received.emit(anns, m),
             on_clear_annotations=lambda: self.bridge.clear_annotations.emit(),
             on_speech=self._on_speech,
-            on_log=lambda msg: self.bridge.log_received.emit(msg),
+            on_log=self._on_log,
+            on_debug_log=lambda msg: self.session_log.write("DEBUG", msg),
             on_metrics=lambda met: self.bridge.metrics_received.emit(met),
-            on_confirmation_request=lambda req: self.bridge.confirmation_requested.emit(req),
+            on_confirmation_request=self._on_confirmation_request,
             on_confirmation_closed=self._on_confirmation_closed,
             on_ai_acting_changed=self._on_ai_acting_changed,
             on_cursor_step=lambda x, y: self.bridge.cursor_moved.emit(x, y),
@@ -123,10 +146,9 @@ class LocalSkydiveApp:
         self.voice_listener = LocalVoiceListener(
             config=config.voice,
             on_transcript=self._on_voice_transcript,
-            on_speech_start=self.speaker.cancel_current,
             on_level=lambda lvl: self.bridge.audio_level_changed.emit(lvl),
-            on_status=lambda s: self.bridge.log_received.emit(s),
-            is_tts_speaking=lambda: self.speaker.is_speaking,
+            on_status=self._on_log,
+            is_tts_speaking=lambda: False,
         )
 
         self._wire_signals()
@@ -139,6 +161,7 @@ class LocalSkydiveApp:
     def _wire_signals(self) -> None:
         self.bridge.state_changed.connect(self._handle_state_changed)
         self.bridge.annotations_received.connect(self._handle_annotations)
+        self.bridge.screen_text_received.connect(self.canvas.show_screen_text)
         self.bridge.clear_annotations.connect(self.canvas.clear_annotations)
         self.bridge.log_received.connect(self.hud.append_log)
         self.bridge.metrics_received.connect(self._handle_metrics)
@@ -150,19 +173,48 @@ class LocalSkydiveApp:
         self.bridge.invoke_hud.connect(self.hud.focus_command_input)
         self.bridge.profile_synced.connect(self.hud.set_profile)
 
-        self.confirm_card.decided.connect(self.orchestrator.resolve_confirmation)
+        self.confirm_card.decided.connect(self._handle_confirmation_decided)
         self.hud.command_submitted.connect(lambda txt: self.orchestrator.submit_user_input(txt, source="text"))
         self.hud.resume_clicked.connect(lambda: self.orchestrator.resume_paused_task(source="hud"))
         self.hud.stop_clicked.connect(lambda: self._on_double_escape())
         self.hud.mic_toggled.connect(self._handle_mic_toggle)
         self.hud.mode_changed.connect(self._handle_mode_changed)
+        self.hud.speed_mode_changed.connect(self._handle_speed_mode_changed)
         self.hud.profile_changed.connect(self._handle_profile_switch)
         self.hud.pointer_speed_changed.connect(self._handle_speed_changed)
         self.hud.theme_changed.connect(self._handle_theme_changed)
         self.hud.safety_option_changed.connect(self._handle_safety_toggle)
         self.hud.custom_instructions_changed.connect(self._handle_custom_instructions_changed)
         self.hud.clear_overlay_clicked.connect(self._handle_clear_session)
+        self.hud.open_logs_clicked.connect(self._handle_open_logs)
         self.hud.quit_clicked.connect(self.shutdown)
+
+    def _on_state_changed(self, state: SessionState, detail: str) -> None:
+        self.session_log.write("STATE", f"{state.value}: {detail}" if detail else state.value)
+        self.bridge.state_changed.emit(state, detail)
+
+    def _on_log(self, msg: str) -> None:
+        self.session_log.write("LOG", msg)
+        self.bridge.log_received.emit(msg)
+
+    def _on_confirmation_request(self, req: ConfirmationRequest) -> None:
+        self.session_log.write(
+            "CONFIRM",
+            f"Requested ({req.decision.rule_id or 'confirm'}) at ({req.screen_x},{req.screen_y}): "
+            f"{req.decision.requires_summary or req.decision.reason}",
+        )
+        self.bridge.confirmation_requested.emit(req)
+
+    def _handle_confirmation_decided(self, approved: bool) -> None:
+        self.session_log.write("CONFIRM", f"Card decision: {'approved' if approved else 'denied'}")
+        self.orchestrator.resolve_confirmation(approved)
+
+    def _handle_open_logs(self) -> None:
+        try:
+            self.session_log.log_dir.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(self.session_log.log_dir))  # type: ignore[attr-defined]
+        except Exception as exc:
+            self._on_log(f"Could not open logs folder ({self.session_log.log_dir}): {exc}")
 
     def _on_confirmation_closed(self) -> None:
         """Hide ConfirmationCard on GUI thread and wait briefly so approved actions never race it."""
@@ -176,8 +228,10 @@ class LocalSkydiveApp:
         self._confirm_closed_event.set()
 
     def _on_speech(self, text: str) -> None:
+        """Render Skydive replies as crisp basic text on screen (original Skydive never talks)."""
+        self.session_log.write("SCREEN_TEXT", text)
         self.bridge.log_received.emit(f"Skydive: {text}")
-        self.speaker.speak(text, interrupt=True)
+        self.bridge.screen_text_received.emit(text)
 
     def _on_ai_acting_changed(self, acting: bool) -> None:
         if acting:
@@ -194,6 +248,7 @@ class LocalSkydiveApp:
         self.orchestrator.abort_session("Stopped by user (Esc×2 / Stop button)")
 
     def _on_voice_transcript(self, text: str) -> None:
+        self.session_log.write("VOICE", text)
         self.bridge.log_received.emit(f"Voice heard: {text}")
         self.orchestrator.submit_user_input(text, source="voice")
 
@@ -276,6 +331,12 @@ class LocalSkydiveApp:
         self.config.control.pointer_speed = speed
         self._save_prefs()
 
+    def _handle_speed_mode_changed(self, speed_mode: str) -> None:
+        if speed_mode in ("default", "fastest"):
+            self.config.control.speed_mode = speed_mode  # type: ignore[assignment]
+            self._save_prefs()
+            self._on_log(f"Speed mode: {speed_mode.upper()}")
+
     def _handle_theme_changed(self, theme_name: str) -> None:
         theme = PRESET_THEMES.get(theme_name)
         if theme:
@@ -325,21 +386,24 @@ class LocalSkydiveApp:
                 self.server.ensure_started(profile_id)
                 self._save_prefs()
                 self.bridge.log_received.emit(f"Local inference ready: {profile_id}")
+                self.session_log.write("LOG", f"Local inference ready: {profile_id}")
                 self.bridge.state_changed.emit(SessionState.IDLE, f"Ready ({profile_id})")
                 self._refresh_vram_badge()
             except Exception as exc:
                 if self._shutting_down:
                     return
                 self.bridge.profile_synced.emit(self.config.active_profile)
+                self.session_log.write("ERROR", f"Failed starting {profile_id}: {exc}")
                 self.bridge.log_received.emit(f"Failed starting {profile_id}: {exc}")
                 self.bridge.state_changed.emit(SessionState.ERROR, str(exc))
 
     def run(self) -> int:
         self.canvas.show()
         self.hud.show()
+        if self.session_log.path is not None:
+            self.hud.append_log(f"Session log: {self.session_log.path}")
         self.screen.start()
         self.input_monitor.start()
-        self.speaker.start()
         self.orchestrator.start()
         self._vram_timer.start()
         self._refresh_vram_badge()
@@ -369,6 +433,7 @@ class LocalSkydiveApp:
         self.input_monitor.stop()
         self.screen.stop()
         self.server.stop()
+        self.session_log.close()
         self.confirm_card.close()
         self.hud.close()
         self.canvas.close()

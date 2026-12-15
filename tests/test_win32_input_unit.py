@@ -189,3 +189,101 @@ def test_tts_speaker_lazy_starts_after_toggled_on() -> None:
         assert spk._thread is not None and spk._thread.is_alive()
     finally:
         spk.stop()
+
+
+def test_move_to_detects_frozen_cursor_and_emits_only_verified_os_positions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_skydive.config import ControlConfig
+    from local_skydive.vision.coordinates import CoordinateMapper
+
+    mapper = CoordinateMapper.full_screen(1920, 1080)
+    monkeypatch.setattr(win32_input, "_send_inputs", lambda inputs: len(inputs))
+
+    # 1. Frozen cursor (e.g. UIPI on elevated window): move_to returns False and emits ZERO ghost steps!
+    ghost_steps: list[tuple[int, int]] = []
+    ctrl_frozen = Win32Controller(
+        config=ControlConfig(speed_mode="default", pointer_speed=2.5),
+        on_cursor_step=lambda x, y: ghost_steps.append((x, y)),
+        cursor_pos_getter=lambda: (100, 100),
+    )
+    assert ctrl_frozen.move_to(800, 600, mapper, smooth=True) is False
+    assert "frozen" in ctrl_frozen.last_error.lower() or "did not" in ctrl_frozen.last_error.lower()
+    assert ghost_steps == []
+
+    # Same in fastest snap mode: returns False with zero ghost divergence!
+    ctrl_fast_frozen = Win32Controller(
+        config=ControlConfig(speed_mode="fastest"),
+        on_cursor_step=lambda x, y: ghost_steps.append((x, y)),
+        cursor_pos_getter=lambda: (100, 100),
+    )
+    assert ctrl_fast_frozen.move_to(800, 600, mapper, smooth=True) is False
+    assert ghost_steps == []
+
+    # 2. Live cursor moving: emits ONLY actual OS positions reported by cursor_pos_getter!
+    pos = [100, 100]
+
+    def fake_send_move(inputs):
+        for inp in inputs:
+            if inp.type == win32_input.INPUT_MOUSE:
+                pos[0] = round(inp.mi.dx * 1919 / 65535)
+                pos[1] = round(inp.mi.dy * 1079 / 65535)
+        return len(inputs)
+
+    monkeypatch.setattr(win32_input, "_send_inputs", fake_send_move)
+    real_steps: list[tuple[int, int]] = []
+    ctrl_ok = Win32Controller(
+        config=ControlConfig(speed_mode="fastest"),
+        on_cursor_step=lambda x, y: real_steps.append((x, y)),
+        cursor_pos_getter=lambda: (pos[0], pos[1]),
+    )
+    assert ctrl_ok.move_to(900, 500, mapper, smooth=True) is True
+    assert real_steps == [(900, 500)]
+
+
+def test_type_text_hybrid_clipboard_paste_tab_split_scancodes_and_unicode_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from local_skydive.config import ControlConfig
+
+    staged: list[str] = []
+    restored: list[int] = []
+    vk_events: list[tuple[int, int, bool]] = []
+
+    def fake_send(inputs):
+        for inp in inputs:
+            vk_events.append((int(inp.ki.wVk), int(inp.ki.wScan), bool(inp.ki.dwFlags & KEYEVENTF_KEYUP)))
+        return len(inputs)
+
+    monkeypatch.setattr(win32_input, "_send_inputs", fake_send)
+    monkeypatch.setattr(win32_input, "_foreground_process_name", lambda: "notepad.exe")
+    monkeypatch.setattr(
+        win32_input._clipboard_paste_mgr,
+        "stage_text",
+        lambda txt: (staged.append(txt), len(staged))[1],
+    )
+    monkeypatch.setattr(
+        win32_input._clipboard_paste_mgr,
+        "schedule_restore",
+        lambda seq, delay_s=0.35: restored.append(seq),
+    )
+
+    # 1. Multi-char text with Tab splits into 2 fast clipboard pastes separated by real Tab + hardware scan codes!
+    ctrl = Win32Controller(ControlConfig(use_clipboard_paste=True, typing_delay_ms=0))
+    assert ctrl.type_text("andrew@openai.com\tHey Andrew, check out Skydive!", press_enter=True) is True
+    assert staged == ["andrew@openai.com", "Hey Andrew, check out Skydive!"]
+    assert restored == [1, 2]
+    # Ctrl+V sent twice, Tab once, Enter once — all with hardware wScan > 0!
+    vks_down = [(vk, scan) for vk, scan, is_up in vk_events if not is_up]
+    assert (0x09, win32_input._vk_to_scancode(0x09)) in vks_down  # Tab
+    assert (0x0D, win32_input._vk_to_scancode(0x0D)) in vks_down  # Enter
+    assert any(vk == 0x11 and scan > 0 for vk, scan in vks_down)  # Ctrl with real scan code
+
+    # 2. When clipboard holds non-text data (stage_text returns None), gracefully falls back to Unicode typing!
+    staged.clear()
+    vk_events.clear()
+    monkeypatch.setattr(win32_input._clipboard_paste_mgr, "stage_text", lambda _txt: None)
+    assert ctrl.type_text("Skydive!", press_enter=False) is True
+    unicode_chars = [chr(scan) for vk, scan, is_up in vk_events if vk == 0 and not is_up]
+    assert "".join(unicode_chars) == "Skydive!"
+

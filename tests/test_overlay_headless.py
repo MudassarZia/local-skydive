@@ -474,3 +474,74 @@ def test_canvas_renders_precise_and_general_annotations_with_5k2k_and_dpi_scalin
         app.processEvents()
 
 
+def test_screen_text_overlay_replaces_talking_and_speed_mode_switches_cleanly(monkeypatch) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "windows")
+    cfg = AppConfig()
+    cfg.voice.enabled = False
+    skydive_app = LocalSkydiveApp(cfg, launch_server=False, persist_prefs=False)
+    spoken_audio: list[str] = []
+    monkeypatch.setattr(skydive_app.speaker, "speak", lambda txt, **kw: spoken_audio.append(txt))
+
+    try:
+        # Default TTS must be OFF and _on_speech must write text on screen WITHOUT speaking aloud!
+        assert cfg.voice.tts_enabled is False
+        skydive_app._on_speech("Yes, I can hear you!")
+        skydive_app.qt_app.processEvents()
+        assert spoken_audio == []
+        assert any(
+            a.kind == AnnotationKind.TEXT and a.text == "Yes, I can hear you!"
+            for a in skydive_app.canvas._annotations
+        )
+
+        # Updating screen text replaces prior ephemeral message cleanly without stacking
+        skydive_app._on_speech("Updated answer")
+        skydive_app.qt_app.processEvents()
+        msg_anns = [a for a in skydive_app.canvas._annotations if a.is_screen_message]
+        assert len(msg_anns) == 1
+        assert msg_anns[0].text == "Updated answer"
+
+        # Explicit TEXT with red + big font + replace + persistent + LINE + FREEHAND render cleanly
+        mapper = CoordinateMapper.full_screen(
+            skydive_app.screen.virtual_desktop.width,
+            skydive_app.screen.virtual_desktop.height,
+        )
+        skydive_app.canvas.add_annotations(
+            [
+                AnnotationSpec(
+                    kind=AnnotationKind.TEXT,
+                    x=500,
+                    y=400,
+                    text="YES!",
+                    color="red",
+                    font_size=120,
+                    persistent=True,
+                    replace=True,
+                ),
+                AnnotationSpec(kind=AnnotationKind.LINE, x=100, y=200, x2=300, y2=200, color="yellow"),
+                AnnotationSpec(
+                    kind=AnnotationKind.FREEHAND,
+                    points=[(200, 300), (240, 340), (320, 260)],
+                    color="lime",
+                ),
+            ],
+            mapper,
+        )
+        assert len(skydive_app.canvas._annotations) == 3
+        assert skydive_app.canvas._annotations[0].persistent is True
+        assert skydive_app.canvas._annotations[0].font_size == 120
+        skydive_app.canvas.repaint()
+        skydive_app.qt_app.processEvents()
+
+        # HUD Speed Mode selector toggles between default and fastest cleanly
+        idx_fast = skydive_app.hud._speed_mode_combo.findData("fastest")
+        assert idx_fast >= 0
+        skydive_app.hud._speed_mode_combo.setCurrentIndex(idx_fast)
+        assert skydive_app.config.control.speed_mode == "fastest"
+    finally:
+        skydive_app.confirm_card.close()
+        skydive_app.hud.close()
+        skydive_app.canvas.close()
+        skydive_app.qt_app.processEvents()
+
+
+

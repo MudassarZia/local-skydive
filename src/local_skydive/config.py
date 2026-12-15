@@ -105,7 +105,7 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             temperature=0.2,
             top_p=0.85,
             top_k=20,
-            max_tokens=1024,
+            max_tokens=512,
             enable_thinking=False,
         ),
         "qwen4-35b-a3b": ModelProfile(
@@ -127,7 +127,7 @@ def default_model_profiles() -> dict[str, ModelProfile]:
             temperature=0.3,
             top_p=0.90,
             top_k=20,
-            max_tokens=1024,
+            max_tokens=512,
             lazy_mode=True,
             load_mode="mmap",
             tensor_overrides=["per_layer_token_embd=CPU"],
@@ -284,15 +284,15 @@ class SafetyConfig(BaseModel):
 class VisionConfig(BaseModel):
     """Real-time screen streaming and ultrawide scaling parameters."""
 
-    target_fps: float = Field(default=8.0, ge=1.0, le=30.0)
-    max_send_width: int = Field(default=1920, ge=800, le=3840)
-    max_send_height: int = Field(default=1080, ge=600, le=2160)
-    jpeg_quality: int = Field(default=82, ge=40, le=95)
+    target_fps: float = Field(default=15.0, ge=1.0, le=30.0)
+    max_send_width: int = Field(default=1440, ge=800, le=3840)
+    max_send_height: int = Field(default=810, ge=600, le=2160)
+    jpeg_quality: int = Field(default=78, ge=40, le=95)
     ring_buffer_size: int = Field(default=16, ge=2, le=60)
     settle_diff_threshold: float = Field(default=0.008, ge=0.0005, le=0.2)
-    settle_wait_max_s: float = Field(default=1.2, ge=0.1, le=5.0)
+    settle_wait_max_s: float = Field(default=0.45, ge=0.05, le=5.0)
     include_uia_elements: bool = True
-    uia_timeout_ms: int = Field(default=150, ge=30, le=1000)
+    uia_timeout_ms: int = Field(default=75, ge=20, le=1000)
 
 
 class VoiceConfig(BaseModel):
@@ -305,9 +305,9 @@ class VoiceConfig(BaseModel):
     sample_rate: int = 16000
     vad_energy_threshold: float = 0.015
     vad_onset_frames: int = Field(default=3, ge=1, le=15)  # Consecutive 30ms voiced frames before barge-in
-    silence_duration_s: float = 0.75
-    min_speech_duration_s: float = 0.25
-    tts_enabled: bool = True
+    silence_duration_s: float = 0.50
+    min_speech_duration_s: float = 0.22
+    tts_enabled: bool = False
     tts_engine: Literal["auto", "kokoro", "sapi", "none"] = "auto"
     tts_rate: int = 2  # Windows SAPI speech rate (-10..10)
     tts_echo_guard: bool = True  # Raise VAD threshold while TTS speaks to avoid self-echo loops
@@ -318,11 +318,13 @@ class VoiceConfig(BaseModel):
 
 
 class ControlConfig(BaseModel):
-    """OS input speed and pointer dynamics."""
+    """OS input speed, Skydive speed mode, and reliable typing parameters."""
 
-    pointer_speed: float = Field(default=1.4, ge=0.3, le=4.0)
-    typing_delay_ms: int = Field(default=4, ge=0, le=80)
-    action_gap_ms: int = Field(default=45, ge=0, le=500)
+    speed_mode: Literal["default", "fastest"] = "default"
+    pointer_speed: float = Field(default=2.0, ge=0.3, le=4.0)
+    typing_delay_ms: int = Field(default=22, ge=0, le=80)
+    use_clipboard_paste: bool = True
+    action_gap_ms: int = Field(default=15, ge=0, le=500)
 
 
 class AppConfig(BaseModel):
@@ -335,6 +337,7 @@ class AppConfig(BaseModel):
     server_port: int = 8092
     ollama_base_url: str = "http://127.0.0.1:11434/v1"
     max_steps_per_task: int = Field(default=25, ge=1, le=100)
+    max_session_logs: int = Field(default=10, ge=1, le=100)
     store_raw_media: bool = False  # Privacy invariant: never persist frames/audio
     custom_instructions: str = ""  # Optional persistent behavioral rules (matches OpenAI Skydive)
     invoke_hotkey: str = "ctrl+alt+space"  # Global shortcut to summon/focus HUD command input
@@ -367,6 +370,7 @@ class AppConfig(BaseModel):
         return {
             "active_profile": self.active_profile,
             "theme_name": self.theme.name,
+            "speed_mode": self.control.speed_mode,
             "pointer_speed": self.control.pointer_speed,
             "confirm_high_stakes": self.safety.confirm_high_stakes,
             "block_terminals": self.safety.block_terminals,
@@ -382,6 +386,9 @@ class AppConfig(BaseModel):
         tname = prefs.get("theme_name")
         if isinstance(tname, str) and tname in PRESET_THEMES:
             self.theme = PRESET_THEMES[tname]
+        smode = prefs.get("speed_mode")
+        if smode in ("default", "fastest"):
+            self.control.speed_mode = smode  # type: ignore[assignment]
         speed = prefs.get("pointer_speed")
         if isinstance(speed, (int, float)) and 0.3 <= float(speed) <= 4.0:
             self.control.pointer_speed = float(speed)
@@ -401,6 +408,11 @@ def default_settings_path() -> Path:
     if appdata:
         return Path(appdata) / "LocalSkydive" / "settings.json"
     return Path.home() / ".local-skydive" / "settings.json"
+
+
+def default_logs_dir() -> Path:
+    """Return the default directory storing rolling text-only debugging session logs."""
+    return default_settings_path().parent / "logs"
 
 
 def load_user_preferences(config: AppConfig, path: Path | None = None) -> bool:

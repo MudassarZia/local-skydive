@@ -106,3 +106,47 @@ def test_parses_open_app_aliases_and_precise_annotation_flag() -> None:
     assert len(turn.annotations) == 1
     assert turn.annotations[0].precise is True
 
+
+def test_parses_skydive_screen_text_sizes_freehand_and_misnested_annotations_in_actions() -> None:
+    # 1. Explicit TEXT + FREEHAND + named font_size + replace + persistent + screen_text alias
+    raw = """{
+      "thought": "Write big red text and sketch checkmark",
+      "annotations": [
+        {"kind": "text", "x": 500, "y": 400, "text": "Yes, I can hear you!", "color": "red", "size": "huge", "persistent": true, "replace": true},
+        {"kind": "freehand", "points": [[100, 100], [150, 160], [240, 80]], "color": "lime"}
+      ],
+      "screen_text": "Yes, I can hear you!",
+      "actions": [],
+      "status": "done"
+    }"""
+    turn = parse_agent_turn(raw)
+    assert turn.speech == "Yes, I can hear you!"
+    assert len(turn.annotations) == 2
+    t_ann, f_ann = turn.annotations
+    assert t_ann.kind == AnnotationKind.TEXT
+    assert t_ann.color == "red"
+    assert t_ann.font_size == 96
+    assert t_ann.persistent is True
+    assert t_ann.replace is True
+    assert f_ann.kind == AnnotationKind.FREEHAND
+    assert len(f_ann.points) == 3
+
+    # 2. Mis-nested `{"type": "text", ...}` or `{"type": "annotations", "items": [...]}` inside `actions`
+    #    is automatically promoted into `annotations` instead of being silently dropped!
+    raw_nested = """{
+      "thought": "Update text",
+      "actions": [
+        {"type": "text", "x": 500, "y": 450, "text": "BIG RED", "color": "red", "font_size": 120, "replace": true},
+        {"type": "annotations", "items": [{"kind": "line", "x": 100, "y": 200, "x2": 300, "y2": 200, "color": "yellow"}]}
+      ],
+      "status": "done"
+    }"""
+    turn2 = parse_agent_turn(raw_nested)
+    assert turn2.actions == []
+    assert len(turn2.annotations) == 2
+    assert turn2.annotations[0].kind == AnnotationKind.TEXT
+    assert turn2.annotations[0].text == "BIG RED"
+    assert turn2.annotations[0].font_size == 120
+    assert turn2.annotations[1].kind == AnnotationKind.LINE
+
+

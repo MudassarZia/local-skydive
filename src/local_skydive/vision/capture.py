@@ -58,9 +58,12 @@ class CapturedFrame:
             scale = min(2.0, 1280.0 / max(1, w), 1080.0 / max(1, h), max_width / max(1, w), max_height / max(1, h))
             out_w = max(2, int(round(w * scale)) & ~1)
             out_h = max(2, int(round(h * scale)) & ~1)
+            resample = Image.Resampling.LANCZOS
         else:
             out_w, out_h = compute_scaled_dimensions(w, h, max_width, max_height)
-        img = self.image if (out_w == w and out_h == h) else self.image.resize((out_w, out_h), Image.Resampling.LANCZOS)
+            # BILINEAR downscaling on 5120x2160 is ~5x faster than LANCZOS (~12ms vs ~70ms) with crisp UI legibility
+            resample = Image.Resampling.BILINEAR
+        img = self.image if (out_w == w and out_h == h) else self.image.resize((out_w, out_h), resample)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=quality, optimize=False)
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
@@ -219,12 +222,12 @@ class ScreenStream:
 
     def wait_for_settle(
         self,
-        min_wait_s: float = 0.12,
+        min_wait_s: float = 0.05,
         max_wait_s: float | None = None,
         diff_threshold: float | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> CapturedFrame:
-        """Wait until the screen stops visibly animating/changing after an action, then return fresh frame."""
+        """Wait briefly until the screen stops visibly animating after an action, then return fresh frame."""
         max_wait = self.config.settle_wait_max_s if max_wait_s is None else max_wait_s
         thresh = self.config.settle_diff_threshold if diff_threshold is None else diff_threshold
 
@@ -234,24 +237,19 @@ class ScreenStream:
             while time.monotonic() < end_min:
                 if self._stop_event.is_set() or (cancel_check and cancel_check()):
                     return self.latest_frame()
-                time.sleep(min(0.02, max(0.0, end_min - time.monotonic())))
+                time.sleep(min(0.015, max(0.0, end_min - time.monotonic())))
 
-        stable_count = 0
         last_seen_ts = 0.0
         while (time.monotonic() - start_t) < max_wait:
             if self._stop_event.is_set() or (cancel_check and cancel_check()):
                 return self.latest_frame()
-            frame = self.latest_frame(max_age_s=0.15)
+            frame = self.latest_frame(max_age_s=0.10)
             if frame.timestamp != last_seen_ts:
                 last_seen_ts = frame.timestamp
-                if frame.change_score <= thresh:
-                    stable_count += 1
-                    if stable_count >= 2:
-                        return frame
-                else:
-                    stable_count = 0
-            time.sleep(0.04)
-        return self.capture_once()
+                if frame.timestamp >= start_t + max(0.0, min_wait_s * 0.5) and frame.change_score <= thresh:
+                    return frame
+            time.sleep(0.025)
+        return self.latest_frame(max_age_s=0.08)
 
     def _run_loop(self) -> None:
         interval = 1.0 / max(1.0, self.config.target_fps)

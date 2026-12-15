@@ -338,7 +338,16 @@ def refine_annotations(
     pad = 5
 
     for ann in specs:
-        if ann.kind == AnnotationKind.RIPPLE or ann.precise:
+        if (
+            ann.kind
+            in {
+                AnnotationKind.RIPPLE,
+                AnnotationKind.TEXT,
+                AnnotationKind.LINE,
+                AnnotationKind.FREEHAND,
+            }
+            or ann.precise
+        ):
             refined.append(ann)
             continue
 

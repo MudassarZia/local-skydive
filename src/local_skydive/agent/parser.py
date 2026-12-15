@@ -83,10 +83,85 @@ def _parse_int(val: object, default: int, *, lo: int | None = None, hi: int | No
     return res
 
 
+_NAMED_FONT_SIZES: dict[str, int] = {
+    "xs": 14,
+    "tiny": 14,
+    "small": 18,
+    "sm": 18,
+    "normal": 26,
+    "medium": 28,
+    "md": 28,
+    "large": 44,
+    "lg": 44,
+    "big": 56,
+    "xl": 72,
+    "xlarge": 72,
+    "huge": 96,
+    "xxl": 108,
+    "giant": 132,
+    "massive": 148,
+}
+
+_ANNOTATION_KIND_ALIASES: dict[str, str] = {
+    "text": "text",
+    "write": "text",
+    "message": "text",
+    "note": "text",
+    "caption": "text",
+    "checklist": "text",
+    "label": "label",
+    "badge": "label",
+    "tag": "label",
+    "line": "line",
+    "stroke": "freehand",
+    "path": "freehand",
+    "polyline": "freehand",
+    "sketch": "freehand",
+    "freehand": "freehand",
+    "draw": "freehand",
+    "rect": "box",
+    "rectangle": "box",
+    "highlight": "box",
+}
+
+
+def _parse_font_size(raw: object) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        key = raw.strip().lower().replace("-", "").replace("_", "").replace(" ", "")
+        if key in _NAMED_FONT_SIZES:
+            return _NAMED_FONT_SIZES[key]
+        raw = re.sub(r"(?:px|pt)$", "", raw.strip(), flags=re.IGNORECASE)
+    try:
+        return max(10, min(220, int(round(float(raw)))))
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_points(raw: object) -> list[tuple[float, float]]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    pts: list[tuple[float, float]] = []
+    for item in raw[:200]:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            px = _clamp_coord(item[0])
+            py = _clamp_coord(item[1])
+            if px is not None and py is not None:
+                pts.append((px, py))
+        elif isinstance(item, dict):
+            px = _clamp_coord(item.get("x"))
+            py = _clamp_coord(item.get("y"))
+            if px is not None and py is not None:
+                pts.append((px, py))
+    return pts
+
+
 def _parse_annotation(raw: object) -> AnnotationSpec | None:
     if not isinstance(raw, dict):
         return None
     kind_raw = str(raw.get("kind", raw.get("type", "circle"))).strip().lower()
+    kind_raw = _ANNOTATION_KIND_ALIASES.get(kind_raw, kind_raw)
     try:
         kind = AnnotationKind(kind_raw)
     except ValueError:
@@ -95,8 +170,8 @@ def _parse_annotation(raw: object) -> AnnotationSpec | None:
     # Support shorthand `point: [x, y]` or `bbox: [x1, y1, x2, y2]`
     x = _clamp_coord(raw.get("x"))
     y = _clamp_coord(raw.get("y"))
-    x2 = _clamp_coord(raw.get("x2"))
-    y2 = _clamp_coord(raw.get("y2"))
+    x2 = _clamp_coord(raw.get("x2", raw.get("end_x")))
+    y2 = _clamp_coord(raw.get("y2", raw.get("end_y")))
 
     if isinstance(raw.get("point"), (list, tuple)) and len(raw["point"]) >= 2:
         x = _clamp_coord(raw["point"][0], x)
@@ -107,14 +182,21 @@ def _parse_annotation(raw: object) -> AnnotationSpec | None:
         x2 = _clamp_coord(raw["bbox"][2], x2)
         y2 = _clamp_coord(raw["bbox"][3], y2)
 
+    points = _parse_points(raw.get("points"))
+    if points and (x is None or y is None):
+        x = points[0][0] if x is None else x
+        y = points[0][1] if y is None else y
+
     radius_raw = raw.get("radius", 28.0)
     try:
         radius = max(4.0, min(400.0, float(radius_raw)))
     except (TypeError, ValueError):
         radius = 28.0
 
-    dur_raw = raw.get("duration_ms", 4500)
-    duration_ms = _parse_int(dur_raw, 4500, lo=300, hi=30000)
+    font_size = _parse_font_size(raw.get("font_size", raw.get("size")))
+    default_dur = 12000 if kind in {AnnotationKind.TEXT, AnnotationKind.FREEHAND, AnnotationKind.LINE} else 4500
+    dur_raw = raw.get("duration_ms", default_dur)
+    duration_ms = _parse_int(dur_raw, default_dur, lo=300, hi=120000)
 
     return AnnotationSpec(
         kind=kind,
@@ -122,11 +204,15 @@ def _parse_annotation(raw: object) -> AnnotationSpec | None:
         y=500.0 if y is None else y,
         x2=x2,
         y2=y2,
+        points=points,
         radius=radius,
         text=str(raw.get("text", "") or ""),
         color=str(raw["color"]) if raw.get("color") else None,
+        font_size=font_size,
         duration_ms=duration_ms,
         precise=bool(raw.get("precise", False)),
+        persistent=bool(raw.get("persistent", False)),
+        replace=bool(raw.get("replace", False)),
     )
 
 
@@ -242,7 +328,54 @@ def parse_agent_turn(raw_text: str) -> AgentTurn:
         raw_acts = [raw_acts]
     elif not isinstance(raw_acts, list):
         raw_acts = []
-    actions = [a for item in raw_acts if (a := _parse_action(item)) is not None]
+
+    actions: list[ActionSpec] = []
+    _inline_ann_types = frozenset(
+        {
+            "text",
+            "draw_text",
+            "write_text",
+            "show_text",
+            "label",
+            "circle",
+            "box",
+            "rect",
+            "rectangle",
+            "arrow",
+            "spotlight",
+            "line",
+            "freehand",
+            "sketch",
+            "polyline",
+            "draw",
+        }
+    )
+    for item in raw_acts:
+        if isinstance(item, dict):
+            t_raw = str(item.get("type", item.get("action", ""))).strip().lower()
+            # Gracefully promote mis-nested annotation objects emitted inside `actions`
+            if t_raw in {"annotations", "annotate"}:
+                nested = item.get("items", item.get("annotations"))
+                if isinstance(nested, dict):
+                    nested = [nested]
+                if isinstance(nested, list):
+                    for sub in nested:
+                        if (ann := _parse_annotation(sub)) is not None:
+                            annotations.append(ann)
+                elif (ann := _parse_annotation(item)) is not None and (ann.text or ann.points):
+                    annotations.append(ann)
+                continue
+            if t_raw in _inline_ann_types:
+                norm_item = dict(item)
+                if t_raw in {"draw_text", "write_text", "show_text"}:
+                    norm_item["kind"] = "text"
+                else:
+                    norm_item.setdefault("kind", t_raw)
+                if (ann := _parse_annotation(norm_item)) is not None:
+                    annotations.append(ann)
+                continue
+        if (act := _parse_action(item)) is not None:
+            actions.append(act)
 
     status_raw = str(obj.get("status", "continue")).strip().lower()
     if status_raw not in {"continue", "done", "needs_user"}:
@@ -253,9 +386,10 @@ def parse_agent_turn(raw_text: str) -> AgentTurn:
     elif any(a.type == ActionType.ASK_USER for a in actions):
         status_raw = "needs_user"
 
+    speech_val = obj.get("speech", obj.get("screen_text", obj.get("message", "")))
     return AgentTurn(
         thought=str(obj.get("thought", "") or ""),
-        speech=str(obj.get("speech", "") or ""),
+        speech=str(speech_val or ""),
         annotations=annotations,
         actions=actions,
         status=status_raw,  # type: ignore[arg-type]
