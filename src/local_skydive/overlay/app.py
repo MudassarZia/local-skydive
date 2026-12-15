@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import sys
 import threading
@@ -19,12 +20,19 @@ from local_skydive.backend.server_manager import LocalServerManager, query_gpu_v
 from local_skydive.backend.vlm_client import InferenceMetrics, VLMClient
 from local_skydive.config import PRESET_THEMES, AppConfig, save_user_preferences
 from local_skydive.control.win32_input import enable_per_monitor_dpi_awareness
-from local_skydive.control.window_info import is_current_process_elevated
+from local_skydive.control.window_info import (
+    is_current_process_elevated,
+    yield_foreground_from_own_process,
+)
 from local_skydive.models import AnnotationSpec, InteractionMode, SessionState
 from local_skydive.overlay.canvas import SkydiveOverlayCanvas
 from local_skydive.overlay.confirm_dialog import ConfirmationCard
 from local_skydive.overlay.hud import SkydiveHudPill
-from local_skydive.overlay.win32_window import get_qt_logical_desktop, get_qt_screen_mappings
+from local_skydive.overlay.win32_window import (
+    get_qt_logical_desktop,
+    get_qt_screen_mappings,
+    set_window_click_through,
+)
 from local_skydive.safety.input_monitor import GlobalInputMonitor
 from local_skydive.session_log import SessionLogStore
 from local_skydive.vision.capture import ScreenStream
@@ -49,6 +57,7 @@ class _UiBridge(QObject):
     cursor_moved = Signal(int, int)
     invoke_hud = Signal()
     profile_synced = Signal(str)
+    hud_passthrough_requested = Signal(bool)
 
 
 class LocalSkydiveApp:
@@ -70,6 +79,9 @@ class LocalSkydiveApp:
         self._switch_lock = threading.Lock()
         self._vram_poll_inflight = threading.Event()
         self._confirm_closed_event = threading.Event()
+        self._hud_passthrough_lock = threading.Lock()
+        self._hud_passthrough_event = threading.Event()
+        self._hud_passthrough_ok = False
         self._last_vram: tuple[int, int] | None = None
 
         enable_per_monitor_dpi_awareness()
@@ -135,6 +147,8 @@ class LocalSkydiveApp:
             screen=self.screen,
             vlm=self.vlm,
             callbacks=callbacks,
+            own_focus_yielder=self._yield_hud_focus,
+            hud_passthrough_handler=self._set_hud_passthrough,
         )
         self.input_monitor = GlobalInputMonitor(
             on_human_override=self._on_human_override,
@@ -172,6 +186,7 @@ class LocalSkydiveApp:
         self.bridge.cursor_moved.connect(self.canvas.update_ghost_cursor)
         self.bridge.invoke_hud.connect(self.hud.focus_command_input)
         self.bridge.profile_synced.connect(self.hud.set_profile)
+        self.bridge.hud_passthrough_requested.connect(self._handle_hud_passthrough)
 
         self.confirm_card.decided.connect(self._handle_confirmation_decided)
         self.hud.command_submitted.connect(lambda txt: self.orchestrator.submit_user_input(txt, source="text"))
@@ -198,12 +213,55 @@ class LocalSkydiveApp:
         self.bridge.log_received.emit(msg)
 
     def _on_confirmation_request(self, req: ConfirmationRequest) -> None:
+        self.hud.remember_external_foreground()
         self.session_log.write(
             "CONFIRM",
             f"Requested ({req.decision.rule_id or 'confirm'}) at ({req.screen_x},{req.screen_y}): "
             f"{req.decision.requires_summary or req.decision.reason}",
         )
         self.bridge.confirmation_requested.emit(req)
+
+    def _yield_hud_focus(self) -> bool:
+        """Yield Windows foreground focus away from Local Skydive's HUD unless user is actively typing."""
+        if self._shutting_down or self.hud.is_user_typing_input():
+            return False
+        hwnd = yield_foreground_from_own_process(
+            own_pid=os.getpid(),
+            preferred_hwnd=self.hud._last_external_hwnd,
+            timeout_s=0.18,
+        )
+        if hwnd > 0:
+            self.hud.note_external_hwnd(hwnd)
+            return True
+        return False
+
+    def _set_hud_passthrough(self, enabled: bool) -> bool:
+        """Temporarily make the capture-excluded HUD click-through on the GUI thread for occluded targets."""
+        if self._shutting_down and enabled:
+            return False
+        with self._hud_passthrough_lock:
+            if QThread.currentThread() == self.qt_app.thread():
+                self._handle_hud_passthrough(enabled)
+                return self._hud_passthrough_ok
+            self._hud_passthrough_ok = False
+            self._hud_passthrough_event.clear()
+            self.bridge.hud_passthrough_requested.emit(enabled)
+            signaled = self._hud_passthrough_event.wait(timeout=0.2)
+            return bool(signaled and self._hud_passthrough_ok)
+
+    def _handle_hud_passthrough(self, enabled: bool) -> None:
+        try:
+            if enabled and not self.hud.isVisible():
+                self._hud_passthrough_ok = False
+            else:
+                hwnd = int(self.hud.winId()) if self.hud.isVisible() or not enabled else 0
+                self._hud_passthrough_ok = (
+                    set_window_click_through(hwnd, enabled) if hwnd else (not enabled)
+                )
+        except Exception:
+            self._hud_passthrough_ok = False
+        finally:
+            self._hud_passthrough_event.set()
 
     def _handle_confirmation_decided(self, approved: bool) -> None:
         self.session_log.write("CONFIRM", f"Card decision: {'approved' if approved else 'denied'}")
@@ -225,6 +283,13 @@ class LocalSkydiveApp:
 
     def _handle_confirmation_closed(self) -> None:
         self.confirm_card.hide()
+        try:
+            if self.hud.isVisible():
+                fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+                if fg == int(self.hud.winId()):
+                    self.hud.yield_focus_to_previous_window()
+        except Exception:
+            pass
         self._confirm_closed_event.set()
 
     def _on_speech(self, text: str) -> None:
@@ -426,6 +491,8 @@ class LocalSkydiveApp:
 
     def shutdown(self) -> None:
         self._shutting_down = True
+        self._hud_passthrough_event.set()
+        self._confirm_closed_event.set()
         self._vram_timer.stop()
         self.orchestrator.stop()
         self.voice_listener.stop()
@@ -434,6 +501,11 @@ class LocalSkydiveApp:
         self.screen.stop()
         self.server.stop()
         self.session_log.close()
+        try:
+            if self.hud.isVisible():
+                set_window_click_through(int(self.hud.winId()), False)
+        except Exception:
+            pass
         self.confirm_card.close()
         self.hud.close()
         self.canvas.close()

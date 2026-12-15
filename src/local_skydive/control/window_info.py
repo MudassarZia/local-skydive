@@ -15,13 +15,35 @@ from local_skydive.models import WindowContext
 user32 = ctypes.windll.user32
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+try:
+    dwmapi = ctypes.WinDLL("dwmapi")
+except Exception:
+    dwmapi = None
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TOKEN_QUERY = 0x0008
 TOKEN_ELEVATION_CLASS = 20
 ERROR_ACCESS_DENIED = 5
 GA_ROOT = 2
+GW_HWNDNEXT = 2
 SW_RESTORE = 9
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+DWMWA_CLOAKED = 14
+
+_SHELL_CHROME_CLASSES: frozenset[str] = frozenset(
+    {
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Progman",
+        "WorkerW",
+        "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+    }
+)
+_DESKTOP_FALLBACK_CLASSES: frozenset[str] = frozenset({"Progman", "WorkerW", "Shell_TrayWnd"})
 
 _UIA_MODULE = None
 
@@ -74,8 +96,18 @@ user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
 user32.GetAncestor.restype = wintypes.HWND
 user32.IsWindow.argtypes = [wintypes.HWND]
 user32.IsWindow.restype = wintypes.BOOL
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsWindowEnabled.argtypes = [wintypes.HWND]
+user32.IsWindowEnabled.restype = wintypes.BOOL
 user32.IsIconic.argtypes = [wintypes.HWND]
 user32.IsIconic.restype = wintypes.BOOL
+user32.GetTopWindow.argtypes = [wintypes.HWND]
+user32.GetTopWindow.restype = wintypes.HWND
+user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+user32.GetWindow.restype = wintypes.HWND
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.ShowWindow.restype = wintypes.BOOL
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
@@ -84,6 +116,17 @@ user32.BringWindowToTop.argtypes = [wintypes.HWND]
 user32.BringWindowToTop.restype = wintypes.BOOL
 user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
 user32.AttachThreadInput.restype = wintypes.BOOL
+_get_window_long_ptr = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+_get_window_long_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+_get_window_long_ptr.restype = ctypes.c_ssize_t
+if dwmapi is not None:
+    dwmapi.DwmGetWindowAttribute.argtypes = [
+        wintypes.HWND,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
 kernel32.GetCurrentProcess.argtypes = []
 kernel32.GetCurrentProcess.restype = wintypes.HANDLE
 kernel32.GetCurrentThreadId.argtypes = []
@@ -179,7 +222,7 @@ def _window_context_for_hwnd(
     win_rect = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
 
     elements: list[dict[str, object]] = []
-    if include_uia and not is_elevated:
+    if include_uia and not is_elevated and int(pid.value) != os.getpid():
         elements = _try_collect_uia_elements(hwnd, timeout_ms=uia_timeout_ms, limit=max_elements)
 
     return WindowContext(
@@ -208,13 +251,159 @@ def get_foreground_window_context(
     )
 
 
-def get_window_context_at_point(px: int, py: int) -> WindowContext:
+def get_window_pid(hwnd: int) -> int:
+    """Return the Windows PID owning `hwnd`, or 0 if unavailable."""
+    if hwnd <= 0:
+        return 0
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return int(pid.value)
+
+
+def is_window_cloaked(hwnd: int) -> bool:
+    """Return True if a top-level window is DWM-cloaked (e.g. suspended UWP app or other desktop)."""
+    if hwnd <= 0 or dwmapi is None:
+        return False
+    try:
+        cloaked = wintypes.DWORD(0)
+        hr = dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd),
+            DWMWA_CLOAKED,
+            ctypes.byref(cloaked),
+            ctypes.sizeof(cloaked),
+        )
+        return hr == 0 and bool(cloaked.value)
+    except Exception:
+        return False
+
+
+def _window_class_name(hwnd: int) -> str:
+    buf = ctypes.create_unicode_buffer(128)
+    n = user32.GetClassNameW(hwnd, buf, len(buf))
+    return buf.value[:n] if n > 0 else ""
+
+
+def _is_usable_external_window(
+    hwnd: int,
+    exclude_pid: int,
+    *,
+    allow_shell: bool = False,
+) -> bool:
+    if hwnd <= 0 or not user32.IsWindow(hwnd):
+        return False
+    if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd) or not user32.IsWindowEnabled(hwnd):
+        return False
+    pid = get_window_pid(hwnd)
+    if pid <= 0 or (exclude_pid > 0 and pid == exclude_pid):
+        return False
+    if is_window_cloaked(hwnd):
+        return False
+    ex = int(_get_window_long_ptr(wintypes.HWND(hwnd), GWL_EXSTYLE))
+    if ex & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE):
+        return False
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return False
+    w = int(rect.right) - int(rect.left)
+    h = int(rect.bottom) - int(rect.top)
+    if w <= 0 or h <= 0:
+        return False
+    cls = _window_class_name(hwnd)
+    if allow_shell:
+        return cls in _DESKTOP_FALLBACK_CLASSES
+    if ex & WS_EX_TOOLWINDOW:
+        return False
+    if cls in _SHELL_CHROME_CLASSES:
+        return False
+    if w < 40 or h < 40:
+        return False
+    return not (cls == "Windows.UI.Core.CoreWindow" and user32.GetWindowTextLengthW(hwnd) <= 0)
+
+
+def find_top_external_window(
+    exclude_pid: int | None = None,
+    *,
+    preferred_hwnd: int = 0,
+) -> int:
+    """Find the topmost visible, non-cloaked desktop window outside `exclude_pid` in Z-order."""
+    exclude = os.getpid() if exclude_pid is None else int(exclude_pid)
+    if preferred_hwnd > 0 and _is_usable_external_window(preferred_hwnd, exclude, allow_shell=False):
+        return int(preferred_hwnd)
+
+    desktop_fallback = 0
+    cur = int(user32.GetTopWindow(None) or 0)
+    seen = 0
+    while cur and seen < 500:
+        seen += 1
+        if _is_usable_external_window(cur, exclude, allow_shell=False):
+            return cur
+        if not desktop_fallback and _is_usable_external_window(cur, exclude, allow_shell=True):
+            desktop_fallback = cur
+        cur = int(user32.GetWindow(cur, GW_HWNDNEXT) or 0)
+    return desktop_fallback
+
+
+def yield_foreground_from_own_process(
+    own_pid: int | None = None,
+    *,
+    preferred_hwnd: int = 0,
+    timeout_s: float = 0.2,
+) -> int:
+    """If our own process currently holds foreground focus, yield focus back to the top external app.
+
+    Returns the external foreground HWND (>0) if focus is outside `own_pid`, or 0 if unable to yield.
+    """
+    own = os.getpid() if own_pid is None else int(own_pid)
+    fg = int(user32.GetForegroundWindow() or 0)
+    if fg > 0 and get_window_pid(fg) != own:
+        return fg
+
+    target = find_top_external_window(exclude_pid=own, preferred_hwnd=preferred_hwnd)
+    if target <= 0:
+        return 0
+    if restore_foreground_window(target, timeout_s=timeout_s):
+        return target
+    cur_fg = int(user32.GetForegroundWindow() or 0)
+    if cur_fg > 0 and get_window_pid(cur_fg) != own:
+        return cur_fg
+    return 0
+
+
+def get_window_context_at_point(
+    px: int, py: int, *, exclude_pid: int | None = None
+) -> WindowContext:
     """Inspect the top-level window located directly beneath physical screen point (px, py)."""
     child_hwnd = user32.WindowFromPoint(wintypes.POINT(int(px), int(py)))
-    if not child_hwnd:
+    if child_hwnd:
+        root_hwnd = int(user32.GetAncestor(child_hwnd, GA_ROOT) or child_hwnd)
+        if exclude_pid is None or get_window_pid(root_hwnd) != exclude_pid:
+            return _window_context_for_hwnd(root_hwnd, include_uia=False)
+    elif exclude_pid is None:
         return WindowContext()
-    root_hwnd = user32.GetAncestor(child_hwnd, GA_ROOT) or child_hwnd
-    return _window_context_for_hwnd(int(root_hwnd), include_uia=False)
+
+    # Walk Z-order when skipping windows owned by `exclude_pid` (e.g. Local Skydive's own HUD)
+    cur = int(user32.GetTopWindow(None) or 0)
+    seen = 0
+    while cur and seen < 500:
+        seen += 1
+        if (
+            user32.IsWindowVisible(cur)
+            and not user32.IsIconic(cur)
+            and user32.IsWindowEnabled(cur)
+            and get_window_pid(cur) != exclude_pid
+            and not is_window_cloaked(cur)
+        ):
+            ex = int(_get_window_long_ptr(wintypes.HWND(cur), GWL_EXSTYLE))
+            if not (ex & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)):
+                rect = wintypes.RECT()
+                if (
+                    user32.GetWindowRect(cur, ctypes.byref(rect))
+                    and rect.left <= px < rect.right
+                    and rect.top <= py < rect.bottom
+                ):
+                    return _window_context_for_hwnd(cur, include_uia=False)
+        cur = int(user32.GetWindow(cur, GW_HWNDNEXT) or 0)
+    return WindowContext()
 
 
 def restore_foreground_window(hwnd: int, timeout_s: float = 0.25) -> bool:

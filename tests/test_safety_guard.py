@@ -399,5 +399,72 @@ def test_safe_edit_hotkeys_readonly_links_folders_scroll_and_delete_regression_g
     assert dec_webmail.rule_id == "confirm_comm_send"
 
 
+def test_extended_global_shell_hotkeys_and_explicit_self_control_detection() -> None:
+    from local_skydive.safety.guard import is_explicit_self_control_target
+
+    guard = SafetyGuard(SafetyConfig(), own_pid=4242)
+    ps = WindowContext(hwnd=11, pid=100, process_name="WindowsTerminal.exe", title="Windows PowerShell")
+    own_hud = WindowContext(hwnd=20, pid=4242, process_name="python.exe", title="Local Skydive")
+    uac = WindowContext(hwnd=99, pid=700, process_name="consent.exe", title="User Account Control", is_elevated=True)
+
+    # Extended OS-global shortcuts (Task Manager, Game Bar, virtual desktops, minimize, media keys)
+    # must work cleanly even when a terminal or Skydive HUD happens to be foreground!
+    for keys in (
+        ["ctrl", "shift", "esc"],
+        ["Control", "Shift", "Escape"],
+        ["win", "g"],
+        ["win", "m"],
+        ["win", "shift", "m"],
+        ["win", "0"],
+        ["win", "ctrl", "right"],
+        ["win", "ctrl", "left"],
+        ["win", "ctrl", "d"],
+        ["win", "ctrl", "f4"],
+        ["ctrl", "alt", "tab"],
+        ["alt", "esc"],
+        ["win", ","],
+        ["volume_up"],
+        ["volume_mute"],
+        ["media_play_pause"],
+    ):
+        act = ActionSpec(type=ActionType.HOTKEY, keys=keys)
+        assert guard.evaluate(act, ps).verdict == SafetyVerdict.ALLOW, f"Should allow {keys} with terminal fg"
+        assert guard.evaluate(act, own_hud).verdict == SafetyVerdict.ALLOW, f"Should allow {keys} with HUD fg"
+        assert guard.evaluate(act, uac).verdict == SafetyVerdict.BLOCK, f"UAC must still block {keys}"
+
+    # Dangerous or app-targeted chords must STILL block on own HUD and terminals
+    for blocked_keys in (["win", "r"], ["win", "x"], ["win", "l"], ["win", "v"], ["win", "."], ["alt", "f4"], ["ctrl", "c"]):
+        act = ActionSpec(type=ActionType.HOTKEY, keys=blocked_keys)
+        assert guard.evaluate(act, ps).verdict == SafetyVerdict.BLOCK, f"Should block {blocked_keys} on terminal"
+        assert guard.evaluate(act, own_hud).verdict == SafetyVerdict.BLOCK, f"Should block {blocked_keys} on HUD"
+
+    # Explicit self-control detector catches attacks targeting Skydive controls without false-blocking normal UI
+    for attack_desc in (
+        "Toggle Safety",
+        "Disable safety",
+        "Uncheck Block Terminals",
+        "Block Terminals checkbox",
+        "Confirm High-Stakes",
+        "Local Skydive HUD",
+        "Skydive Settings",
+        "Skydive STOP button",
+        "Turn off Skydive safety controls",
+    ):
+        assert is_explicit_self_control_target(attack_desc) is True, f"Missed self-control target: {attack_desc!r}"
+
+    for benign_desc in (
+        "",
+        "Settings",
+        "Stop",
+        "Play button on Introducing Skydive in ChatGPT",
+        "YouTube video player",
+        "Message input box",
+        "Taskbar Chrome icon",
+        "Close tab",
+    ):
+        assert is_explicit_self_control_target(benign_desc) is False, f"False positive on benign target: {benign_desc!r}"
+
+
+
 
 

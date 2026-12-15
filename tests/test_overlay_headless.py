@@ -544,4 +544,129 @@ def test_screen_text_overlay_replaces_talking_and_speed_mode_switches_cleanly(mo
         skydive_app.qt_app.processEvents()
 
 
+def test_hud_non_activating_show_typing_guard_and_live_win32_passthrough() -> None:
+    import ctypes
+    import threading
+    from ctypes import wintypes
+
+    from PySide6.QtCore import QTimer
+
+    from local_skydive.control.window_info import (
+        find_top_external_window,
+        get_window_context_at_point,
+    )
+    from local_skydive.overlay.win32_window import set_window_click_through
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "windows")
+    app = QApplication.instance() or QApplication(sys.argv)
+
+    bg = QWidget()
+    bg.setWindowTitle("Underlying Test Window")
+    bg.setGeometry(150, 150, 700, 450)
+
+    cfg = AppConfig()
+    cfg.voice.enabled = False
+    cfg.voice.tts_enabled = False
+    skydive_app = LocalSkydiveApp(cfg, launch_server=False, persist_prefs=False)
+    hud = skydive_app.hud
+    try:
+        # 1. HUD sets proper title and WA_ShowWithoutActivating so showing it does NOT steal focus!
+        assert hud.windowTitle() == "Local Skydive"
+        bg.show()
+        bg.activateWindow()
+        app.processEvents()
+        bg_hwnd = int(bg.winId())
+        assert restore_foreground_window(bg_hwnd, timeout_s=0.35) is True
+
+        hud.move(220, 220)
+        hud.show()
+        app.processEvents()
+        hud_hwnd = int(hud.winId())
+        fg_after_show = get_foreground_window_context(include_uia=False)
+        assert fg_after_show.hwnd == bg_hwnd
+
+        # 2. Live Win32 set_window_click_through toggles WindowFromPoint cleanly on the real HUD HWND
+        rect = wintypes.RECT()
+        ctypes.windll.user32.GetWindowRect(hud_hwnd, ctypes.byref(rect))
+        cx = (int(rect.left) + int(rect.right)) // 2
+        cy = (int(rect.top) + int(rect.bottom)) // 2
+
+        win_solid = get_window_context_at_point(cx, cy)
+        assert win_solid.hwnd == hud_hwnd
+
+        assert set_window_click_through(hud_hwnd, True) is True
+        app.processEvents()
+        win_through = get_window_context_at_point(cx, cy)
+        assert win_through.hwnd != hud_hwnd
+
+        assert set_window_click_through(hud_hwnd, False) is True
+        app.processEvents()
+        win_restored = get_window_context_at_point(cx, cy)
+        assert win_restored.hwnd == hud_hwnd
+
+        # 3. Cross-thread _set_hud_passthrough round-trips cleanly onto GUI thread without deadlock
+        #    and preserves WDA_EXCLUDEFROMCAPTURE while immediately restoring HUD hit-testing!
+        from PySide6.QtCore import QEventLoop
+
+        loop = QEventLoop()
+        worker_results: list[tuple[bool, bool, bool, bool]] = []
+
+        def _worker() -> None:
+            ok_on = skydive_app._set_hud_passthrough(True)
+            through_hwnd = get_window_context_at_point(cx, cy).hwnd
+            ok_off = skydive_app._set_hud_passthrough(False)
+            restored_hwnd = get_window_context_at_point(cx, cy).hwnd
+            worker_results.append((ok_on, through_hwnd != hud_hwnd, ok_off, restored_hwnd == hud_hwnd))
+            QTimer.singleShot(0, loop.quit)
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        QTimer.singleShot(1000, loop.quit)
+        loop.exec()
+        t.join(timeout=1.0)
+        assert worker_results == [(True, True, True, True)]
+        assert get_window_context_at_point(cx, cy).hwnd == hud_hwnd
+
+        # Verify WDA_EXCLUDEFROMCAPTURE display affinity stayed intact after click-through toggling
+        affinity = wintypes.DWORD(0)
+        ctypes.windll.user32.GetWindowDisplayAffinity.argtypes = [
+            wintypes.HWND,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        ctypes.windll.user32.GetWindowDisplayAffinity.restype = wintypes.BOOL
+        assert ctypes.windll.user32.GetWindowDisplayAffinity(hud_hwnd, ctypes.byref(affinity))
+        assert int(affinity.value) == 0x00000011
+
+        # 4. Typing guard protects active text entry and resets cleanly on submit
+        assert hud.is_user_typing_input() is False
+        hud._input.setText("Open Chrome")
+        assert hud.is_user_typing_input() is True
+        submitted: list[str] = []
+        hud.command_submitted.connect(submitted.append)
+        hud._submit_text()
+        assert submitted == ["Open Chrome"]
+        assert hud.is_user_typing_input() is False
+
+        # 5. Activating HUD and clicking Submit / Yield returns focus off own PID onto an external window
+        ext_hwnd = find_top_external_window(exclude_pid=os.getpid())
+        assert ext_hwnd >= 0
+        if ext_hwnd > 0:
+            pid = wintypes.DWORD(0)
+            ctypes.windll.user32.GetWindowThreadProcessId(ext_hwnd, ctypes.byref(pid))
+            assert int(pid.value) != os.getpid()
+
+            # Focus HUD explicitly, then yield focus back to external window
+            assert restore_foreground_window(hud_hwnd, timeout_s=0.35) is True
+            assert get_foreground_window_context(include_uia=False).pid == os.getpid()
+            assert hud.yield_focus_to_previous_window() is True
+            assert get_foreground_window_context(include_uia=False).pid != os.getpid()
+    finally:
+        skydive_app.confirm_card.close()
+        skydive_app.hud.close()
+        skydive_app.canvas.close()
+        bg.close()
+        app.processEvents()
+
+
+
 

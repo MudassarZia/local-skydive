@@ -27,6 +27,16 @@ user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
 user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
 user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(MONITORINFO)]
 user32.GetMonitorInfoW.restype = wintypes.BOOL
+user32.SetWindowPos.argtypes = [
+    wintypes.HWND,
+    wintypes.HWND,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.UINT,
+]
+user32.SetWindowPos.restype = wintypes.BOOL
 
 _get_window_long_ptr = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
 _set_window_long_ptr = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
@@ -41,6 +51,12 @@ WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TOPMOST = 0x00000008
+
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
 
 # Windows 10 2004+ / Windows 11: window is invisible to screen capture (BitBlt / DXGI / mss)
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
@@ -65,6 +81,38 @@ def make_window_click_through(hwnd: int) -> bool:
         new_style = style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
         _set_window_long_ptr(wintypes.HWND(hwnd), GWL_EXSTYLE, new_style)
         return True
+    except Exception:
+        return False
+
+
+def set_window_click_through(hwnd: int, click_through: bool) -> bool:
+    """Dynamically toggle Win32 WS_EX_TRANSPARENT pass-through on an interactive layered window.
+
+    Preserves all other extended styles (including WS_EX_LAYERED and WDA_EXCLUDEFROMCAPTURE)
+    and flushes hit-test caching via SetWindowPos(SWP_FRAMECHANGED).
+    """
+    if not hwnd:
+        return False
+    try:
+        h = wintypes.HWND(hwnd)
+        style = int(_get_window_long_ptr(h, GWL_EXSTYLE))
+        if click_through:
+            new_style = style | WS_EX_LAYERED | WS_EX_TRANSPARENT
+        else:
+            new_style = style & ~WS_EX_TRANSPARENT
+        if new_style != style:
+            _set_window_long_ptr(h, GWL_EXSTYLE, new_style)
+            user32.SetWindowPos(
+                h,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+        after = int(_get_window_long_ptr(h, GWL_EXSTYLE))
+        return bool(after & WS_EX_TRANSPARENT) == bool(click_through)
     except Exception:
         return False
 

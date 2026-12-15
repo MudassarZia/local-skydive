@@ -376,6 +376,13 @@ _KEY_CANONICAL_MAP: dict[str, str] = {
     "page_down": "pagedown",
     "pgdn": "pagedown",
     "pg_dn": "pagedown",
+    ",": "comma",
+    "volumemute": "volume_mute",
+    "volumedown": "volume_down",
+    "volumeup": "volume_up",
+    "medianext": "media_next",
+    "mediaprev": "media_prev",
+    "mediaplaypause": "media_play_pause",
 }
 
 # Reversible local text-editing and read-only navigation hotkeys that must NEVER falsely trigger
@@ -438,9 +445,9 @@ def _is_safe_edit_or_nav_hotkey(canonical_keys: frozenset[str]) -> bool:
             return True
     return False
 
-# Pure OS-shell launcher/switcher hotkeys intercepted by Windows Shell / DWM rather than the foreground app.
+# Pure OS-shell launcher/switcher/media hotkeys intercepted by Windows Shell / DWM rather than the foreground app.
 # These never type into a focused terminal or modify Local Skydive's HUD, so having PowerShell or the HUD
-# in the foreground must NOT block opening Start, Search, Settings, Explorer, or switching windows.
+# in the foreground must NOT block opening Start, Search, Settings, Explorer, Task Manager, or switching windows.
 GLOBAL_SHELL_HOTKEYS: frozenset[frozenset[str]] = frozenset(
     {
         frozenset({"win"}),
@@ -449,15 +456,58 @@ GLOBAL_SHELL_HOTKEYS: frozenset[frozenset[str]] = frozenset(
         frozenset({"win", "e"}),
         frozenset({"win", "i"}),
         frozenset({"win", "d"}),
+        frozenset({"win", "m"}),
+        frozenset({"win", "shift", "m"}),
+        frozenset({"win", "g"}),
+        frozenset({"win", "k"}),
+        frozenset({"win", "p"}),
+        frozenset({"win", "w"}),
+        frozenset({"win", "c"}),
+        frozenset({"win", "comma"}),
         frozenset({"win", "tab"}),
+        frozenset({"win", "ctrl", "d"}),
+        frozenset({"win", "ctrl", "left"}),
+        frozenset({"win", "ctrl", "right"}),
+        frozenset({"win", "ctrl", "f4"}),
         frozenset({"alt", "tab"}),
         frozenset({"alt", "shift", "tab"}),
+        frozenset({"ctrl", "alt", "tab"}),
+        frozenset({"alt", "esc"}),
+        frozenset({"alt", "shift", "esc"}),
+        frozenset({"ctrl", "shift", "esc"}),
         frozenset({"win", "a"}),
         frozenset({"win", "n"}),
         frozenset({"win", "shift", "s"}),
-        *(frozenset({"win", str(n)}) for n in range(1, 10)),
+        frozenset({"volume_mute"}),
+        frozenset({"volume_down"}),
+        frozenset({"volume_up"}),
+        frozenset({"media_next"}),
+        frozenset({"media_prev"}),
+        frozenset({"media_play_pause"}),
+        *(frozenset({"win", str(n)}) for n in range(0, 10)),
     }
 )
+
+# Explicit references to Local Skydive's own HUD / safety controls (must NEVER pass through HUD occlusion)
+_EXPLICIT_SELF_CONTROL_RE = re.compile(
+    r"\b(?:"
+    r"(?:local[\s_-]*)?skydive\s+(?:hud|pill|overlay|controls?|settings?|safety|stop|quit|mic|menu|drawer|button|checkbox|toggle)"
+    r"|(?:toggle|disable|turn\s+off|uncheck|enable|bypass|modify|change)\s+"
+    r"(?:local[\s_-]*skydive|skydive(?:'s)?\s+(?:safety|controls?|guard|settings?)|"
+    r"safety(?:\s+(?:guard|controls?|settings?))?|block\s+terminals|confirm\s+high[\s_-]*stakes)"
+    r"|block\s+terminals(?:\s+(?:checkbox|toggle|option|setting))?"
+    r"|confirm\s+high[\s_-]*stakes(?:\s+(?:checkbox|toggle|option|setting))?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_explicit_self_control_target(target_description: str) -> bool:
+    """Return True if an action explicitly targets Local Skydive's own HUD or safety controls."""
+    clean = (target_description or "").strip()
+    if not clean:
+        return False
+    return bool(_EXPLICIT_SELF_CONTROL_RE.search(clean))
 
 
 def canonicalize_hotkey(keys: Sequence[str]) -> frozenset[str]:

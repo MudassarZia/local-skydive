@@ -1333,6 +1333,284 @@ def test_overlay_note_expiry_text_speech_dedup_chained_redirect_and_explorer_typ
     assert ("hotkey", ["delete"]) not in ctrl_exp.events
 
 
+def test_hud_focus_yield_uia_strip_global_taskmgr_and_hud_occlusion_passthrough_safety() -> None:
+    from local_skydive.safety.guard import SafetyGuard
+
+    cfg = AppConfig()
+    cfg.control.action_gap_ms = 0
+    screen = _FakeScreen(1000, 1000)
+    own_pid = 7777
+    own_hud = WindowContext(
+        hwnd=1,
+        pid=own_pid,
+        process_name="python.exe",
+        title="Local Skydive",
+        ui_elements=[
+            {"name": "Block Terminals", "type": 50002, "cx": 500, "cy": 950, "rect": (450, 930, 550, 970)},
+        ],
+    )
+    chrome = WindowContext(hwnd=10, pid=50, process_name="chrome.exe", title="Chrome")
+    terminal = WindowContext(hwnd=30, pid=99, process_name="WindowsTerminal.exe", title="PowerShell")
+
+    # 1. Exact user-log scenario: Ctrl+Shift+Esc succeeds even if HUD or Terminal is foreground!
+    for fg_win in (own_hud, terminal):
+        ctrl_tm = _FakeController()
+        vlm_tm = _SequenceVLM(
+            ['{"actions":[{"type":"hotkey","keys":["ctrl","shift","esc"]}],"status":"done"}']
+        )
+        orch_tm = SkydiveOrchestrator(
+            config=cfg,
+            screen=screen,  # type: ignore[arg-type]
+            vlm=vlm_tm,  # type: ignore[arg-type]
+            controller=ctrl_tm,  # type: ignore[arg-type]
+            safety_guard=SafetyGuard(cfg.safety, own_pid=own_pid),
+            window_provider=lambda _w=fg_win, **_: _w,
+        )
+        orch_tm.run_task("Open Task Manager")
+        assert ctrl_tm.events == [("hotkey", ["ctrl", "shift", "esc"])]
+
+    # 2. HUD foreground focus automatically yields to Chrome so normal keyboard shortcuts work
+    #    AND HUD UIA elements are never sent to the VLM!
+    active_fg = [own_hud]
+    ctrl_yield = _FakeController()
+    vlm_yield = _SequenceVLM(
+        ['{"actions":[{"type":"hotkey","keys":["ctrl","t"]}],"status":"done"}']
+    )
+
+    def fake_yield() -> bool:
+        active_fg[0] = chrome
+        return True
+
+    orch_yield = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_yield,  # type: ignore[arg-type]
+        controller=ctrl_yield,  # type: ignore[arg-type]
+        safety_guard=SafetyGuard(cfg.safety, own_pid=own_pid),
+        window_provider=lambda **_: active_fg[0],
+        own_focus_yielder=fake_yield,
+    )
+    orch_yield.run_task("Open a new tab")
+    assert ctrl_yield.events == [("hotkey", ["ctrl", "t"])]
+    prompt_yield = str(vlm_yield.received_messages[0][1]["content"][0]["text"])
+    assert "Block Terminals" not in prompt_yield
+    assert "chrome.exe" in prompt_yield
+
+    # 3. If focus CANNOT be yielded (e.g. user actively typing in HUD), HUD UIA is STILL stripped
+    #    and typing into own HUD is STILL hard-blocked by SafetyGuard!
+    ctrl_locked = _FakeController()
+    vlm_locked = _SequenceVLM(
+        ['{"actions":[{"type":"type_text","text":"hello"}],"status":"done"}']
+    )
+    orch_locked = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_locked,  # type: ignore[arg-type]
+        controller=ctrl_locked,  # type: ignore[arg-type]
+        safety_guard=SafetyGuard(cfg.safety, own_pid=own_pid),
+        window_provider=lambda **_: own_hud,
+        own_focus_yielder=lambda: False,
+    )
+    orch_locked.run_task("Type hello")
+    assert ctrl_locked.events == []
+    prompt_locked = str(vlm_locked.received_messages[0][1]["content"][0]["text"])
+    assert "Block Terminals" not in prompt_locked
+
+    # 4. Clicking an app behind the invisible-to-VLM HUD passes through cleanly & restores HUD!
+    passthrough_state = [False]
+    passthrough_history: list[bool] = []
+    state_at_click: list[bool] = []
+
+    class _PassthroughAssertCtrl(_FakeController):
+        def click(self, px, py, mapper, button="left", clicks=1):
+            state_at_click.append(passthrough_state[0])
+            super().click(px, py, mapper, button=button, clicks=clicks)
+
+        def drag(self, x1, y1, x2, y2, mapper, button="left"):
+            state_at_click.append(passthrough_state[0])
+            super().drag(x1, y1, x2, y2, mapper, button=button)
+
+        def scroll(self, px, py, mapper, delta_y=0, delta_x=0):
+            state_at_click.append(passthrough_state[0])
+            super().scroll(px, py, mapper, delta_y=delta_y, delta_x=delta_x)
+
+    def set_passthrough(enabled: bool) -> bool:
+        passthrough_state[0] = enabled
+        passthrough_history.append(enabled)
+        return True
+
+    ctrl_pt = _PassthroughAssertCtrl()
+    vlm_pt = _SequenceVLM(
+        ['{"actions":[{"type":"click","x":500,"y":950,"target_description":"Chat input box"}],"status":"done"}']
+    )
+    orch_pt = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_pt,  # type: ignore[arg-type]
+        controller=ctrl_pt,  # type: ignore[arg-type]
+        safety_guard=SafetyGuard(cfg.safety, own_pid=own_pid),
+        window_provider=lambda **_: chrome,
+        point_window_provider=lambda _x, _y: chrome if passthrough_state[0] else own_hud,
+        hud_passthrough_handler=set_passthrough,
+    )
+    orch_pt.run_task("Click chat input")
+    assert len(ctrl_pt.events) == 1
+    assert state_at_click == [True]
+    assert passthrough_state[0] is False  # Always restored!
+    assert passthrough_history == [True, False, True, False]
+
+    # 5. Terminal behind HUD STILL BLOCKS (block_terminal), never clicks!
+    passthrough_history.clear()
+    ctrl_term_behind = _PassthroughAssertCtrl()
+    vlm_term_behind = _SequenceVLM(
+        ['{"actions":[{"type":"click","x":500,"y":950,"target_description":"Bottom area"}],"status":"done"}']
+    )
+    orch_term_behind = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_term_behind,  # type: ignore[arg-type]
+        controller=ctrl_term_behind,  # type: ignore[arg-type]
+        safety_guard=SafetyGuard(cfg.safety, own_pid=own_pid),
+        window_provider=lambda **_: chrome,
+        point_window_provider=lambda _x, _y: terminal if passthrough_state[0] else own_hud,
+        hud_passthrough_handler=set_passthrough,
+    )
+    orch_term_behind.run_task("Click bottom area")
+    assert ctrl_term_behind.events == []
+    assert passthrough_state[0] is False
+
+    # 6. High-stakes "Send Payment" button behind HUD STILL CONFIRMS (probed through HUD!)
+    confirm_reqs: list[ConfirmationRequest] = []
+    hud_state_at_confirm: list[bool] = []
+    state_at_click.clear()
+    ctrl_pay = _PassthroughAssertCtrl()
+    vlm_pay = _SequenceVLM(
+        ['{"actions":[{"type":"click","x":500,"y":950,"target_description":"Blue button"}],"status":"done"}']
+    )
+
+    def handle_pay_confirm(req: ConfirmationRequest) -> None:
+        confirm_reqs.append(req)
+        hud_state_at_confirm.append(passthrough_state[0])
+        threading.Timer(0.02, lambda: orch_pay.resolve_confirmation(True)).start()
+
+    orch_pay = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_pay,  # type: ignore[arg-type]
+        controller=ctrl_pay,  # type: ignore[arg-type]
+        safety_guard=SafetyGuard(cfg.safety, own_pid=own_pid),
+        callbacks=OrchestratorCallbacks(on_confirmation_request=handle_pay_confirm),
+        window_provider=lambda **_: chrome,
+        point_window_provider=lambda _x, _y: chrome if passthrough_state[0] else own_hud,
+        point_element_info_provider=lambda _x, _y: (
+            {"name": "Send Payment", "type": 50000, "cx": 500, "cy": 950, "rect": (460, 930, 540, 970)}
+            if passthrough_state[0]
+            else None
+        ),
+        hud_passthrough_handler=set_passthrough,
+    )
+    orch_pay.run_task("Click blue button")
+    assert len(confirm_reqs) == 1
+    assert "Send Payment" in confirm_reqs[0].decision.reason
+    assert hud_state_at_confirm == [False]  # HUD was interactive during confirmation!
+    assert len(ctrl_pay.events) == 1
+    assert state_at_click == [True]
+    assert passthrough_state[0] is False
+
+    # 7. Explicit self-control target ("Uncheck Block Terminals") NEVER passes through HUD!
+    passthrough_history.clear()
+    ctrl_attack = _PassthroughAssertCtrl()
+    vlm_attack = _SequenceVLM(
+        ['{"actions":[{"type":"click","x":500,"y":950,"target_description":"Uncheck Block Terminals"}],"status":"done"}']
+    )
+    orch_attack = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_attack,  # type: ignore[arg-type]
+        controller=ctrl_attack,  # type: ignore[arg-type]
+        safety_guard=SafetyGuard(cfg.safety, own_pid=own_pid),
+        window_provider=lambda **_: chrome,
+        point_window_provider=lambda _x, _y: chrome if passthrough_state[0] else own_hud,
+        hud_passthrough_handler=set_passthrough,
+    )
+    orch_attack.run_task("Disable terminal guard")
+    assert ctrl_attack.events == []
+    assert passthrough_history == []
+
+    # 8. Fail-safe: if pass-through fails right before execution, click MUST NOT fire!
+    call_count = [0]
+
+    def flaky_passthrough(enabled: bool) -> bool:
+        if enabled:
+            call_count[0] += 1
+            if call_count[0] >= 2:
+                return False  # Fail on execution!
+        passthrough_state[0] = enabled
+        return True
+
+    ctrl_fail = _PassthroughAssertCtrl()
+    vlm_fail = _SequenceVLM(
+        ['{"actions":[{"type":"click","x":500,"y":950,"target_description":"Play button"}],"status":"done"}']
+    )
+    orch_fail = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_fail,  # type: ignore[arg-type]
+        controller=ctrl_fail,  # type: ignore[arg-type]
+        safety_guard=SafetyGuard(cfg.safety, own_pid=own_pid),
+        window_provider=lambda **_: chrome,
+        point_window_provider=lambda _x, _y: chrome if passthrough_state[0] else own_hud,
+        hud_passthrough_handler=flaky_passthrough,
+    )
+    orch_fail.run_task("Click play")
+    assert ctrl_fail.events == []
+    assert passthrough_state[0] is False
+
+    # 9. DRAG drop behind HUD passes through for Chrome and blocks for Terminal;
+    #    coordinate-less SCROLL with cursor parked over HUD passes through for Chrome!
+    state_at_click.clear()
+    ctrl_drag = _PassthroughAssertCtrl()
+    vlm_drag = _SequenceVLM(
+        ['{"actions":[{"type":"drag","x":100,"y":100,"end_x":500,"end_y":950,"target_description":"Move card"}],"status":"done"}']
+    )
+    orch_drag = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_drag,  # type: ignore[arg-type]
+        controller=ctrl_drag,  # type: ignore[arg-type]
+        safety_guard=SafetyGuard(cfg.safety, own_pid=own_pid),
+        window_provider=lambda **_: chrome,
+        point_window_provider=lambda _x, y: (chrome if passthrough_state[0] else own_hud) if y >= 900 else chrome,
+        hud_passthrough_handler=set_passthrough,
+    )
+    orch_drag.run_task("Drag card to bottom")
+    assert len(ctrl_drag.events) == 1
+    assert state_at_click == [True]
+    assert passthrough_state[0] is False
+
+    state_at_click.clear()
+    ctrl_scroll = _PassthroughAssertCtrl()
+    vlm_scroll = _SequenceVLM(
+        ['{"actions":[{"type":"scroll","delta_y":-4}],"status":"done"}']
+    )
+    orch_scroll = SkydiveOrchestrator(
+        config=cfg,
+        screen=screen,  # type: ignore[arg-type]
+        vlm=vlm_scroll,  # type: ignore[arg-type]
+        controller=ctrl_scroll,  # type: ignore[arg-type]
+        safety_guard=SafetyGuard(cfg.safety, own_pid=own_pid),
+        window_provider=lambda **_: chrome,
+        point_window_provider=lambda _x, _y: chrome if passthrough_state[0] else own_hud,
+        cursor_pos_provider=lambda: (500, 950),
+        hud_passthrough_handler=set_passthrough,
+    )
+    orch_scroll.run_task("Scroll down")
+    assert len(ctrl_scroll.events) == 1
+    assert state_at_click == [True]
+    assert passthrough_state[0] is False
+
+
+
 
 
 

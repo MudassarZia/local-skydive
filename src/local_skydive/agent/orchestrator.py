@@ -21,7 +21,7 @@ from local_skydive.control.app_launcher import (
     launch_windows_app,
     resolve_app_target,
 )
-from local_skydive.control.win32_input import Win32Controller
+from local_skydive.control.win32_input import Win32Controller, get_cursor_position
 from local_skydive.control.window_info import (
     UIA_CONTROL_TYPE_NAMES,
     get_focused_uia_control_type,
@@ -32,6 +32,7 @@ from local_skydive.control.window_info import (
     is_current_process_elevated,
     probe_uia_elements_at_points,
     restore_foreground_window,
+    yield_foreground_from_own_process,
 )
 from local_skydive.models import (
     ActionSpec,
@@ -44,7 +45,12 @@ from local_skydive.models import (
     SessionState,
     WindowContext,
 )
-from local_skydive.safety.guard import SafetyGuard, is_global_shell_hotkey
+from local_skydive.safety.guard import (
+    PASSIVE_ACTION_TYPES,
+    SafetyGuard,
+    is_explicit_self_control_target,
+    is_global_shell_hotkey,
+)
 from local_skydive.vision.annotations import refine_annotations
 from local_skydive.vision.capture import ScreenStream, frame_diff_score
 from local_skydive.vision.click_target import resolve_safe_click_target
@@ -251,6 +257,9 @@ class SkydiveOrchestrator:
         app_resolver: Callable[[str], InstalledApp | None] | None = None,
         process_elevated_provider: Callable[[], bool] | None = None,
         focused_control_type_provider: Callable[[], int] | None = None,
+        own_focus_yielder: Callable[[], bool] | None = None,
+        hud_passthrough_handler: Callable[[bool], bool] | None = None,
+        cursor_pos_provider: Callable[[], tuple[int, int]] | None = None,
     ) -> None:
         self.config = config
         self.screen = screen
@@ -278,6 +287,15 @@ class SkydiveOrchestrator:
         )
         self._window_focus_restorer = window_focus_restorer or (
             None if window_provider is not None else restore_foreground_window
+        )
+        self._own_focus_yielder = own_focus_yielder or (
+            None
+            if window_provider is not None
+            else (lambda: yield_foreground_from_own_process(own_pid=self.safety_guard.own_pid) > 0)
+        )
+        self._hud_passthrough_handler = hud_passthrough_handler
+        self._cursor_pos_provider = cursor_pos_provider or (
+            None if window_provider is not None else get_cursor_position
         )
         self._app_launcher = app_launcher or (
             lambda query, block_terminals: launch_windows_app(
@@ -703,6 +721,27 @@ class SkydiveOrchestrator:
                 self._set_state(SessionState.ERROR, str(exc))
                 self._emit_log(f"Task error: {exc}")
 
+    def _is_own_window(self, win: WindowContext | None) -> bool:
+        return (
+            win is not None
+            and win.pid > 0
+            and win.pid == self.safety_guard.own_pid
+        )
+
+    def _has_valid_external_window(self, win: WindowContext | None) -> bool:
+        return (
+            win is not None
+            and (win.hwnd > 0 or win.pid > 0 or bool(win.process_name.strip()))
+            and not self._is_own_window(win)
+        )
+
+    def _can_passthrough_hud(self, action: ActionSpec) -> bool:
+        return (
+            self._hud_passthrough_handler is not None
+            and self._point_window_provider is not None
+            and not is_explicit_self_control_target(action.target_description)
+        )
+
     def _resolve_target_element_info(
         self,
         observed_window: WindowContext,
@@ -942,9 +981,27 @@ class SkydiveOrchestrator:
                     _err: list[Exception] = win_err,
                 ) -> None:
                     try:
-                        _holder.append(
-                            self._window_provider(include_uia=_inc, uia_timeout_ms=_budget)
-                        )
+                        win = self._window_provider(include_uia=_inc, uia_timeout_ms=_budget)
+                        if (
+                            self._is_own_window(win)
+                            and self._mode == InteractionMode.ACT
+                            and self._own_focus_yielder is not None
+                        ):
+                            try:
+                                if self._own_focus_yielder():
+                                    win = self._window_provider(
+                                        include_uia=_inc, uia_timeout_ms=_budget
+                                    )
+                            except Exception:
+                                pass
+                        # Never leak Local Skydive's own HUD UIA elements into VLM prompts
+                        if (
+                            self._is_own_window(win)
+                            and getattr(win, "ui_elements", None)
+                            and hasattr(win, "model_copy")
+                        ):
+                            win = win.model_copy(update={"ui_elements": []})
+                        _holder.append(win)
                     except Exception as exc:
                         _err.append(exc)
 
@@ -1261,6 +1318,7 @@ class SkydiveOrchestrator:
                     target_control_type = 0
                     exec_point_override: tuple[int, int] | None = None
                     click_adjust_note = ""
+                    use_hud_passthrough = False
                     is_pointer_action = action.type in {
                         ActionType.CLICK,
                         ActionType.DOUBLE_CLICK,
@@ -1268,48 +1326,135 @@ class SkydiveOrchestrator:
                         ActionType.DRAG,
                         ActionType.SCROLL,
                     }
+
+                    # If Local Skydive's own HUD still holds foreground focus (e.g. after user clicked
+                    # Settings/Mic/Resume or dragged the HUD), yield focus back to the user's real app
+                    # before evaluating foreground keyboard/scroll actions.
+                    needs_foreground_target = (
+                        action.type not in PASSIVE_ACTION_TYPES
+                        and action.type != ActionType.OPEN_APP
+                        and not is_global_shell_hotkey(action)
+                        and not (is_pointer_action and action.x is not None and action.y is not None)
+                    )
+                    if (
+                        needs_foreground_target
+                        and self._is_own_window(live_win)
+                        and self._own_focus_yielder is not None
+                        and not is_explicit_self_control_target(action.target_description)
+                    ):
+                        try:
+                            if self._own_focus_yielder():
+                                live_win = self._window_provider(include_uia=False)
+                        except Exception:
+                            pass
+
                     if is_pointer_action and action.x is not None and action.y is not None:
                         tpx, tpy = mapper.norm_to_screen(action.x, action.y)
                         if self._point_window_provider is not None:
                             target_win = self._point_window_provider(tpx, tpy)
-                        start_info = self._resolve_target_element_info(window, target_win, tpx, tpy)
-                        start_elem = str(start_info.get("name", "") or "").strip() if start_info else ""
-                        target_control_type = int(start_info.get("type", 0) or 0) if start_info else 0
 
-                        # General pre-click retargeting: avoid accidental row checkboxes/hover icons
-                        # when the user/model intended to open the enclosing list/table/tree item.
-                        if action.type in {ActionType.CLICK, ActionType.DOUBLE_CLICK}:
-                            same_win_cache = (
-                                window.ui_elements
-                                if (target_win is None or target_win.hwnd in (0, window.hwnd))
-                                else ()
-                            )
-                            resolved_click = resolve_safe_click_target(
-                                tpx,
-                                tpy,
-                                target_description=action.target_description,
-                                goal=current_goal,
-                                element_info=start_info,
-                                ui_elements=same_win_cache,
-                                point_element_info_provider=self._point_element_info_provider,
-                                desktop=mapper.virtual_desktop,
-                            )
-                            if resolved_click.adjusted:
-                                exec_point_override = (resolved_click.px, resolved_click.py)
-                                tpx, tpy = resolved_click.px, resolved_click.py
-                                if self._point_window_provider is not None:
-                                    target_win = self._point_window_provider(tpx, tpy)
-                                start_elem = resolved_click.element_name
-                                target_control_type = resolved_click.control_type
-                                orig_tag = UIA_CONTROL_TYPE_NAMES.get(
-                                    resolved_click.original_control_type, "sub-control"
+                        passthrough_probe_active = False
+                        if self._is_own_window(target_win) and self._can_passthrough_hud(action):
+                            assert self._hud_passthrough_handler is not None
+                            assert self._point_window_provider is not None
+                            if self._hud_passthrough_handler(True):
+                                passthrough_probe_active = True
+                                try:
+                                    underlying_win = self._point_window_provider(tpx, tpy)
+                                    if self._has_valid_external_window(underlying_win):
+                                        target_win = underlying_win
+                                        use_hud_passthrough = True
+                                except Exception:
+                                    pass
+
+                        try:
+                            start_info = self._resolve_target_element_info(window, target_win, tpx, tpy)
+                            start_elem = str(start_info.get("name", "") or "").strip() if start_info else ""
+                            target_control_type = int(start_info.get("type", 0) or 0) if start_info else 0
+
+                            # General pre-click retargeting: avoid accidental row checkboxes/hover icons
+                            # when the user/model intended to open the enclosing list/table/tree item.
+                            if action.type in {ActionType.CLICK, ActionType.DOUBLE_CLICK}:
+                                same_win_cache = (
+                                    window.ui_elements
+                                    if (target_win is None or target_win.hwnd in (0, window.hwnd))
+                                    else ()
                                 )
-                                click_adjust_note = (
-                                    f"adjusted from {orig_tag} {resolved_click.original_element_name!r} to row body"
+                                resolved_click = resolve_safe_click_target(
+                                    tpx,
+                                    tpy,
+                                    target_description=action.target_description,
+                                    goal=current_goal,
+                                    element_info=start_info,
+                                    ui_elements=same_win_cache,
+                                    point_element_info_provider=self._point_element_info_provider,
+                                    desktop=mapper.virtual_desktop,
                                 )
-                                self._emit_debug(f"Step {global_step}: {resolved_click.reason}")
+                                if resolved_click.adjusted:
+                                    exec_point_override = (resolved_click.px, resolved_click.py)
+                                    tpx, tpy = resolved_click.px, resolved_click.py
+                                    start_elem = resolved_click.element_name
+                                    target_control_type = resolved_click.control_type
+                                    if self._point_window_provider is not None:
+                                        target_win = self._point_window_provider(tpx, tpy)
+                                        if (
+                                            not passthrough_probe_active
+                                            and self._is_own_window(target_win)
+                                            and self._can_passthrough_hud(action)
+                                            and self._hud_passthrough_handler is not None
+                                            and self._hud_passthrough_handler(True)
+                                        ):
+                                            passthrough_probe_active = True
+                                            underlying_adj = self._point_window_provider(tpx, tpy)
+                                            if self._has_valid_external_window(underlying_adj):
+                                                target_win = underlying_adj
+                                                use_hud_passthrough = True
+                                                adj_info = self._resolve_target_element_info(
+                                                    window, target_win, tpx, tpy
+                                                )
+                                                if adj_info:
+                                                    start_elem = str(adj_info.get("name", "") or "").strip()
+                                                    target_control_type = int(adj_info.get("type", 0) or 0)
+                                        elif self._is_own_window(target_win):
+                                            use_hud_passthrough = False
+                                    orig_tag = UIA_CONTROL_TYPE_NAMES.get(
+                                        resolved_click.original_control_type, "sub-control"
+                                    )
+                                    click_adjust_note = (
+                                        f"adjusted from {orig_tag} {resolved_click.original_element_name!r} to row body"
+                                    )
+                                    self._emit_debug(f"Step {global_step}: {resolved_click.reason}")
+                        finally:
+                            if passthrough_probe_active and self._hud_passthrough_handler is not None:
+                                self._hud_passthrough_handler(False)
                         if start_elem:
                             elem_names.append(start_elem)
+                    elif (
+                        action.type == ActionType.SCROLL
+                        and (action.x is None or action.y is None)
+                        and self._cursor_pos_provider is not None
+                        and self._point_window_provider is not None
+                        and self._can_passthrough_hud(action)
+                    ):
+                        try:
+                            cpx, cpy = self._cursor_pos_provider()
+                            cur_win = self._point_window_provider(cpx, cpy)
+                            if self._is_own_window(cur_win):
+                                assert self._hud_passthrough_handler is not None
+                                resolved_under_cursor = False
+                                if self._hud_passthrough_handler(True):
+                                    try:
+                                        underlying_cur = self._point_window_provider(cpx, cpy)
+                                        if self._has_valid_external_window(underlying_cur):
+                                            target_win = underlying_cur
+                                            use_hud_passthrough = True
+                                            resolved_under_cursor = True
+                                    finally:
+                                        self._hud_passthrough_handler(False)
+                                if not resolved_under_cursor:
+                                    target_win = cur_win
+                        except Exception:
+                            pass
 
                     if (
                         action.type == ActionType.DRAG
@@ -1318,10 +1463,27 @@ class SkydiveOrchestrator:
                     ):
                         dpx, dpy = mapper.norm_to_screen(action.end_x, action.end_y)
                         drop_win: WindowContext | None = None
+                        drop_probe_active = False
                         if self._point_window_provider is not None:
                             drop_win = self._point_window_provider(dpx, dpy)
-                            extra_wins.append(drop_win)
-                        drop_elem = self._resolve_target_element_name(window, drop_win, dpx, dpy)
+                            if self._is_own_window(drop_win) and self._can_passthrough_hud(action):
+                                assert self._hud_passthrough_handler is not None
+                                if self._hud_passthrough_handler(True):
+                                    drop_probe_active = True
+                                    try:
+                                        underlying_drop = self._point_window_provider(dpx, dpy)
+                                        if self._has_valid_external_window(underlying_drop):
+                                            drop_win = underlying_drop
+                                            use_hud_passthrough = True
+                                    except Exception:
+                                        pass
+                        try:
+                            if drop_win is not None:
+                                extra_wins.append(drop_win)
+                            drop_elem = self._resolve_target_element_name(window, drop_win, dpx, dpy)
+                        finally:
+                            if drop_probe_active and self._hud_passthrough_handler is not None:
+                                self._hud_passthrough_handler(False)
                         if drop_elem and drop_elem not in elem_names:
                             elem_names.append(drop_elem)
 
@@ -1502,9 +1664,27 @@ class SkydiveOrchestrator:
                             break
                         continue
 
-                    executed = self._execute_action(
-                        action, mapper, override_point=exec_point_override
-                    )
+                    if use_hud_passthrough:
+                        if self._hud_passthrough_handler is None or not self._hud_passthrough_handler(True):
+                            msg = "Safety blocked: could not pass pointer action safely through Skydive HUD."
+                            self._emit_log(msg)
+                            self._emit_speech("Blocked by safety: Skydive controls are protected.")
+                            last_speech = msg
+                            pending_speech = ""
+                            history.append(msg)
+                            turn_blocked = True
+                            should_stop = True
+                            break
+                        try:
+                            executed = self._execute_action(
+                                action, mapper, override_point=exec_point_override
+                            )
+                        finally:
+                            self._hud_passthrough_handler(False)
+                    else:
+                        executed = self._execute_action(
+                            action, mapper, override_point=exec_point_override
+                        )
                     if self._is_interrupted():
                         history.append(f"Interrupted during {self._summarize_action(action)}")
                         break
